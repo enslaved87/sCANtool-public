@@ -97,7 +97,10 @@ ALLOW_REUSE_KERNEL = True
 EARLY_FULL_CLONE_GO = False
 # 2026-12-28: a usable module voltage below this refuses the write before
 # the helper is uploaded. No reading (bare bench module) does not refuse.
-WRITE_MIN_BATTERY_V = 12.0
+# 2026-12-29: was 12.0. A good battery with key on and engine off can read a
+# little under that, and v1.0.12 wrote there with a warning only.
+WRITE_MIN_BATTERY_V = 11.0
+WRITE_WARN_BATTERY_V = 12.0
 # 2026-12-28: the shipped helper build. A blob that does not match is never
 # uploaded. Update this line when write_kernel.bin is rebuilt on purpose.
 WRITE_KERNEL_SHA256 = "dee1799bae628f76918d8082d1e6f889fbea0f8e13d5168c11b32200e1885742"
@@ -1126,6 +1129,8 @@ def _battery_gate(ext, log: LogFn) -> None:
             f"Module voltage {v:.1f} V is below {WRITE_MIN_BATTERY_V:.1f} V. "
             "Charge the battery or connect a supply. Nothing was erased."
         )
+    if v < WRITE_WARN_BATTERY_V:
+        log(f"WARN: module voltage {v:.1f} V is low. A charger or supply is recommended for a write.")
 
 
 def restore_preread(

@@ -375,11 +375,22 @@ def test_go_switches_mean_the_module_not_the_callers_word(rig, monkeypatch):
 def test_low_battery_refuses_before_the_helper_is_uploaded(rig):
     image = make_image(1)
     world, bus = rig(make_image(2))
-    world.battery = 11.4
+    world.battery = 10.4
     with pytest.raises(w.WriteBlocked) as ctx:
         w.execute_write(image=bytes(image), dest=0x40000, bus=bus, variant="early")
-    assert "11.4" in str(ctx.value)
+    assert "10.4" in str(ctx.value)
     assert world.uploads == 0 and bus.frames == 0
+
+
+def test_key_on_battery_under_12_writes_with_a_warning(rig):
+    """v1.0.12 wrote here. Key on, engine off, a good battery can read 11.8 V."""
+    image = make_image(1)
+    world, bus = rig(make_image(2))
+    world.battery = 11.8
+    lines = []
+    out = w.execute_write(image=bytes(image), dest=0x40000, bus=bus, variant="early", log=lines.append)
+    assert out.ok and world.nor[0x40000:0x60000] == image[0x40000:0x60000]
+    assert any("11.8 V is low" in ln for ln in lines)
 
 
 @pytest.mark.parametrize("reading", [None, 0.0, 12.0, 13.9])

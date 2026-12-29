@@ -35,7 +35,7 @@ Vehicle scan, identity, datalog, E92 full-read, and EARLY/LATE E92 flash write.
   build, else from a complete same-OS `{OSID}_SKIP_TAILS.bin` beside the
   image. If neither fits, the clone is refused before anything is erased.
   A complete image is written exactly as it is. A battery reading under
-  12.0 V refuses the write. A shadow dump is used only when its name
+  11.0 V refuses the write. Under 12.0 V it warns. A shadow dump is used only when its name
   belongs to the image, or when every shadow dump in the folder is the same.
   `0x1F800` is never programmed.
 
@@ -150,7 +150,7 @@ write on a late bench module.
   that module, and says so. Clone no longer takes another module's shadow
   dump. EARLY clone is still calibration, OS, HAS and VIN page. It is refused
   when the VIN page holds data that the helper cannot erase.
-  A write does not start below 12.0 V.
+  A write does not start below 11.0 V, and warns below 12.0 V.
 - **Scan.** Modules with three or more codes showed none. Codes of other
   modules were listed under Engine. Freeze frame was one byte off. No answer
   was shown as "0 codes, MIL off". All four are fixed.
