@@ -150,6 +150,7 @@ write on a late bench module.
   that module, and says so. Clone no longer takes another module's shadow
   dump. EARLY clone is still calibration, OS, HAS and VIN page. It is refused
   when the VIN page holds data that the helper cannot erase.
+  A write does not start below 12.0 V.
 - **Scan.** Modules with three or more codes showed none. Codes of other
   modules were listed under Engine. Freeze frame was one byte off. No answer
   was shown as "0 codes, MIL off". All four are fixed.
@@ -158,6 +159,8 @@ write on a late bench module.
 - **Window.** It does not close during a read or a write. Confirm boxes
   default to the harmless button. Values have units, and "not answered" is
   no longer shown as a result.
+  On a small or scaled screen the tabs scroll instead of running under the
+  taskbar (checked down to 800 x 420).
 
 ## Notes (v1.0.12)
 

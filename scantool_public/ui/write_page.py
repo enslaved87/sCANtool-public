@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QRect, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QRect, QSize, Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -239,6 +239,7 @@ class WritePage(QWidget):
         self.log.setPlainText(dest_lines)
         body.add_output(self.tree_caption, 0)
         body.add_output(self.tree, 2)
+        self.tree.viewport().installEventFilter(self)
         body.add_output(self.log_caption, 0)
         body.add_output(self.log, 3)
 
@@ -680,7 +681,6 @@ class WritePage(QWidget):
                     col, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
                 )
             self.tree.addTopLevelItem(item)
-        self.tree.resizeColumnToContents(0)
         self.tree.resizeColumnToContents(1)
         self._wrap_tree()
 
@@ -691,18 +691,32 @@ class WritePage(QWidget):
         """
         if not hasattr(self, "tree"):
             return
-        width = max(80, self.tree.columnWidth(2) - 16)
+        # 2026-12-29: on a narrow window the first column wraps as well, so the
+        # explanation keeps about 200 px instead of ending in '…'.
         fm = self.tree.fontMetrics()
+        rows = [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
+        # From the text, not resizeColumnToContents: that reads the hints set below.
+        full = max([fm.horizontalAdvance(r.text(0)) for r in rows] or [100]) + 30
+        room = self.tree.viewport().width() - self.tree.columnWidth(1) - 200
+        self.tree.setColumnWidth(0, min(full, max(150, room)))
         flags = int(Qt.TextFlag.TextWordWrap)
-        for i in range(self.tree.topLevelItemCount()):
-            item = self.tree.topLevelItem(i)
-            rect = fm.boundingRect(QRect(0, 0, width, 100000), flags, item.text(2))
-            item.setSizeHint(2, QSize(width, max(fm.height(), rect.height()) + 8))
+        for item in rows:
+            for col in (0, 2):
+                width = max(80, self.tree.columnWidth(col) - 26)
+                rect = fm.boundingRect(QRect(0, 0, width, 100000), flags, item.text(col))
+                item.setSizeHint(col, QSize(width, max(fm.height(), rect.height()) + 8))
         self.tree.scheduleDelayedItemsLayout()
 
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._wrap_tree()
+    def eventFilter(self, obj, event) -> bool:
+        # The table's own width, not the page's: the pane around it can scroll.
+        if (
+            event.type() == QEvent.Type.Resize
+            and hasattr(self, "tree")
+            and obj is self.tree.viewport()
+            and event.size().width() != event.oldSize().width()
+        ):
+            self._wrap_tree()
+        return super().eventFilter(obj, event)
 
     def _append(self, line: str) -> None:
         self.log.appendPlainText(line)

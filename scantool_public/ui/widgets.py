@@ -269,6 +269,7 @@ class PageBody(QWidget):
 
         self.controls = QWidget()
         self.controls.setObjectName("controlColumn")
+        self.controls.setMaximumWidth(CONTROL_WIDTH)
         self.control_layout = QVBoxLayout(self.controls)
         # Right margin keeps text clear of the scroll bar when it shows.
         self.control_layout.setContentsMargins(0, 0, _SCROLL_GUTTER, 0)
@@ -296,7 +297,20 @@ class PageBody(QWidget):
         self.output_layout = QVBoxLayout(self.output)
         self.output_layout.setContentsMargins(0, 0, 0, 0)
         self.output_layout.setSpacing(8)
-        row.addWidget(self.output, 1)
+        # 2026-12-29: at 150 % display scaling a 1366 x 768 screen leaves about
+        # 911 x 450. The minimum heights of the tables and the log together
+        # made the window taller than that, and its lower edge ended up under
+        # the taskbar. The pane scrolls instead.
+        self.output_scroll = QScrollArea()
+        self.output_scroll.setObjectName("controlScroll")
+        self.output_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.output_scroll.setWidgetResizable(True)
+        self.output_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.output_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.output_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.output_scroll.setWidget(self.output)
+        self.output_scroll.setMinimumSize(160, 120)
+        row.addWidget(self.output_scroll, 1)
 
     def add_control(self, widget: QWidget) -> None:
         self.control_layout.addWidget(widget)

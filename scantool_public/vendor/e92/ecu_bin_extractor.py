@@ -102,7 +102,7 @@ BATTERY_CACHE_GRACE_S = 180.0  # bench: reuse recent good $42 if one poll misses
 SKIP_BOUNDARY_MASK = 0xF800
 SKIP_F800_TAILS = False
 ECC_READ_HOLES = ((0x1FFF8, 8), (0x2FFF8, 8))
-# Erased …F800 pages on the 2026-10-14 Camaro no-skip read. A genuine
+# Erased …F800 pages on the 2026-10-14 in-car no-skip read. A genuine
 # read's all-FF tails are this set. Sixty-three FF tails means the old
 # skip-tail prefill is still on.
 KNOWN_ERASED_TAIL_PAGES = frozenset({

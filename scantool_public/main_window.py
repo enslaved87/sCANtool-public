@@ -48,7 +48,9 @@ class MainWindow(QMainWindow):
         avail = screen.availableGeometry() if screen is not None else None
         width = min(1180, avail.width() - 40) if avail is not None else 1180
         height = min(760, avail.height() - 60) if avail is not None else 760
-        self.resize(max(820, width), max(520, height))
+        if avail is None:
+            width, height = max(820, width), max(520, height)
+        self.resize(width, height)
         self._session = Session()
         self._adapters: list[dict] = []
         self._busy = False
@@ -65,11 +67,12 @@ class MainWindow(QMainWindow):
         brow = QHBoxLayout(bar)
         brow.setContentsMargins(10, 6, 10, 6)
         brow.setSpacing(8)
-        brand = QLabel(f"<b>{PRODUCT_NAME}</b>")
+        brand = self._brand = QLabel(f"<b>{PRODUCT_NAME}</b>")
         brand.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        brand.setMinimumWidth(1)  # resizeEvent hides it before it would be cut
         brow.addWidget(brand)
         self.adapter = QComboBox()
-        self.adapter.setMinimumWidth(220)
+        self.adapter.setMinimumWidth(165)
         self.adapter.setMaximumWidth(360)
         self.adapter.setAccessibleName("Adapter")
         self.adapter.setToolTip(
@@ -152,6 +155,12 @@ class MainWindow(QMainWindow):
 
         self._refresh_adapters()
         self._on_conn(False)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        # On a narrow window the room goes to the adapter and the vehicle line.
+        # The product name is in the title bar as well.
+        self._brand.setVisible(self.width() >= 960)
 
     def _refresh_adapters(self) -> None:
         prefs = load_prefs()
