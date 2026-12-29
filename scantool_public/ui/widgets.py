@@ -268,8 +268,7 @@ class PageBody(QWidget):
         col.setSpacing(8)
 
         self.controls = QWidget()
-        self.controls.setObjectName("controlColumn")
-        self.controls.setMaximumWidth(CONTROL_WIDTH)
+        self.controls.setObjectName("controlColumnInner")
         self.control_layout = QVBoxLayout(self.controls)
         # Right margin keeps text clear of the scroll bar when it shows.
         self.control_layout.setContentsMargins(0, 0, _SCROLL_GUTTER, 0)

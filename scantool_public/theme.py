@@ -115,7 +115,7 @@ QProgressBar {{
 QProgressBar::chunk {{ background: {ACCENT}; }}
 QStatusBar {{ background: {PANEL}; border-top: 1px solid {GRID}; color: {DIM}; }}
 QWidget#sessionBar {{ background: {PANEL}; border-bottom: 1px solid {GRID}; }}
-QWidget#controlColumn {{ background: {BG}; }}
+QWidget#controlColumn, QWidget#controlColumnInner {{ background: {BG}; }}
 QWidget#outputPane {{ background: {BG}; }}
 QLabel#muted {{ color: {SUBTLE}; }}
 QLabel#hint {{ color: {DIM}; }}
