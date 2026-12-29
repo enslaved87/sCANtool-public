@@ -943,12 +943,14 @@ def _is_late(variant: str, seed_len: int) -> bool:
 
 
 def _unsupported_write_target(variant: str, vin: str = "") -> bool:
-    """Refuse non-E92 passenger VIN families. Not a product name."""
-    v = (variant or "").strip().lower()
-    vin = (vin or "").strip().upper()
-    if v == "unsupported":
-        return True
-    return len(vin) >= 3 and vin[:3] == "1G1"
+    """True only when the module did not unlock as EARLY or LATE E92.
+
+    2026-12-29: a VIN prefix used to be refused here as well. The seed-key
+    gate, the image match, the voltage gate and the preflight already
+    cover a write. vin stays in the signature for the callers.
+    """
+    del vin
+    return (variant or "").strip().lower() == "unsupported"
 
 
 def plan_write(

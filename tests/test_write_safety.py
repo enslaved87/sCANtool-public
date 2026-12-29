@@ -994,3 +994,28 @@ def test_switch_on_refuses_a_later_dest_without_the_boot_compare(rig, monkeypatc
     with pytest.raises(w.WriteBlocked):
         _clone(image, bus, 0x14000, reuse_kernel=True)
     assert bus.erases == []
+
+
+# ---------------------------------------------- 1G1 is the target, not a block (2026-12-29)
+
+
+def test_a_chevrolet_car_vin_is_not_an_unsupported_target():
+    """A VIN starting 1G1 used to be refused. It is not a reason to refuse."""
+    assert w._unsupported_write_target("early", "1G1FE1R70K0100000") is False
+    assert w._unsupported_write_target("late", "1G1FE1R70K0100000") is False
+
+
+def test_a_module_that_did_not_unlock_as_e92_is_still_refused():
+    assert w._unsupported_write_target("unsupported", "") is True
+    assert w._unsupported_write_target("unsupported", "1G1FE1R70K0100000") is True
+
+
+def test_a_camaro_vin_module_is_written(rig):
+    cam = "1G1FE1R70K0100000"
+    image = make_image(1)
+    image[w.VIN_ADDR : w.VIN_ADDR + 17] = cam.encode("ascii")
+    world, bus = rig(make_image(2))
+    world.vin = cam
+    world.nor[w.VIN_ADDR : w.VIN_ADDR + 17] = cam.encode("ascii")
+    out = w.execute_write(image=bytes(image), dest=0x40000, bus=bus, variant="early")
+    assert out.ok and world.nor[0x40000:0x60000] == image[0x40000:0x60000]

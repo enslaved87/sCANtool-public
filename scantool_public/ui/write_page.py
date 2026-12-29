@@ -413,12 +413,6 @@ class WritePage(QWidget):
             else "Off: no write is running."
         )
         why = self._why_off(shipped)
-        if not why and not self._busy and live_vin.upper().startswith("1G1"):
-            # The write code refuses this VIN group after the confirm boxes.
-            why = (
-                "Note: this build refuses to write when the ECU's VIN starts "
-                "with 1G1. The job would stop with 'Write refused for this module'."
-            )
         self.why.setText(why)
         self.why.setVisible(bool(why))
         if writing:
