@@ -30,9 +30,14 @@ Vehicle scan, identity, datalog, E92 full-read, and EARLY/LATE E92 flash write.
   run — B+ off 8–10 s, then run **Write entire** again with the same
   image to heal mixed cal/OS/HAS. Image VIN (`0x100B4`) and live CAL
   are checked before dest 1.
-  Remaining `FF` tails on an older skip-tail dump are replaced from live
-  flash on clone, then from a same-OS `{OSID}_SKIP_TAILS.bin` beside the
-  image if live is still `FF`. `0x1F800` is never programmed.
+  An older skip-tail dump has blank `…F800` tails. On clone a tail is
+  taken from the connected module only if the whole module holds the same
+  build, else from a complete same-OS `{OSID}_SKIP_TAILS.bin` beside the
+  image. If neither fits, the clone is refused before anything is erased.
+  A complete image is written exactly as it is. A battery reading under
+  12.0 V refuses the write. A shadow dump is used only when its name
+  belongs to the image, or when every shadow dump in the folder is the same.
+  `0x1F800` is never programmed.
 
 ## What it does not do
 
@@ -129,6 +134,30 @@ compiler `.o` / `.elf` / `.map` files.
 
 End users download `sCANtool-windows.zip` from GitHub Releases, not
 from a clone. Attach that zip as a Release asset; do not commit it.
+
+## Notes (v1.0.13, release candidate)
+
+Tested on a simulated bus and in the demo mode. **Not yet run on a real
+module.** Before a release it needs one full read and one calibration
+write on a late bench module.
+
+- **Read.** A block that could not be read three times was stored as `FF`
+  and the file was still called good. Now the read fails, names the
+  addresses and keeps the bytes as `.bin.incomplete`. A shadow read with a
+  missing block no longer shows a password.
+- **Write.** The dest list is held against the module's security seed. If a
+  boot block cannot be put back, the tool sends no reset and nothing else to
+  that module, and says so. Clone no longer takes another module's shadow
+  dump. EARLY clone is still calibration, OS, HAS and VIN page. It is refused
+  when the VIN page holds data that the helper cannot erase.
+- **Scan.** Modules with three or more codes showed none. Codes of other
+  modules were listed under Engine. Freeze frame was one byte off. No answer
+  was shown as "0 codes, MIL off". All four are fixed.
+- **Datalog.** Runs at the rate you set, as far as the vehicle answers, and
+  shows the measured rate.
+- **Window.** It does not close during a read or a write. Confirm boxes
+  default to the harmless button. Values have units, and "not answered" is
+  no longer shown as a result.
 
 ## Notes (v1.0.12)
 

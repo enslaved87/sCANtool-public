@@ -17,13 +17,42 @@ _DEFAULTS: dict[str, Any] = {
 }
 
 
+def _coerce(key: str, value: Any) -> Any:
+    """Value in the type the program expects, or the default.
+
+    2026-12-28: a wrong type in prefs.json (a hand edit, a damaged file)
+    raised ValueError while the main window was built, on every start.
+    """
+    if key not in _DEFAULTS:
+        return value
+    default = _DEFAULTS[key]
+    try:
+        if isinstance(default, bool):
+            return bool(value)
+        if isinstance(default, int):
+            if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+                return default
+            return int(value)
+        if isinstance(default, float):
+            if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+                return default
+            out = float(value)
+            return out if out == out and out not in (float("inf"), float("-inf")) else default
+        if isinstance(default, str):
+            return value if isinstance(value, str) else str(value)
+    except (TypeError, ValueError):
+        return default
+    return value
+
+
 def load_prefs() -> dict[str, Any]:
     doc = dict(_DEFAULTS)
     try:
         if PREFS_PATH.is_file():
             raw = json.loads(PREFS_PATH.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
-                doc.update({k: raw[k] for k in raw if k in _DEFAULTS or k in raw})
+                for key, value in raw.items():
+                    doc[key] = _coerce(key, value)
     except Exception:
         return dict(_DEFAULTS)
     return doc

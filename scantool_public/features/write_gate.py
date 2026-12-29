@@ -1,8 +1,11 @@
 """Write surface — EARLY and LATE E92 dest-gate.
 
-Public write uses this product's SRAM helper (SCPB-W1). Boot /
-VIN page / 0x1F000, and any path that is not raw CAN stay refused.
+Public write uses this product's SRAM helper (SCPB-W1). 0x1F000 and any
+path that is not raw CAN stay refused. Boot, VIN and low flash are written
+only by LATE clone. EARLY clone writes the VIN page and no boot.
 """
+# 2026-12-28: the lines above said boot and VIN were always refused. LATE
+# clone has written them since v1.0.8.
 
 from __future__ import annotations
 

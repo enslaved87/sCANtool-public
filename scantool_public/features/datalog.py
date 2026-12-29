@@ -28,12 +28,38 @@ def pid_meta(hex_pid: str) -> dict:
     return dict((pid_catalog().get("pids") or {}).get(hex_pid.upper()) or {"name": hex_pid})
 
 
+def _fmt_value(v: float) -> str:
+    """Four significant digits, but never an exponent.
+
+    2026-12-28: "%.4g" wrote 23456 km as 2.346e+04. Values that would get
+    an exponent are written in full instead.
+    """
+    text = f"{v:.4g}"
+    if "e" in text or "E" in text:
+        text = f"{v:.5f}".rstrip("0").rstrip(".")
+    return text
+
+
 class CsvLog:
     def __init__(self, path: Path, pids: list[str]):
         ensure_user_dirs()
-        self.path = path
         self.pids = [p.upper() for p in pids]
-        self._fh = path.open("w", newline="", encoding="utf-8")
+        # 2026-12-28: never open an existing log for writing. A second log
+        # started in the same second used to empty the first.
+        path = Path(path)
+        fh = None
+        for n in range(1, 1000):
+            cand = path if n == 1 else path.with_name(f"{path.stem}_{n}{path.suffix}")
+            try:
+                fh = cand.open("x", newline="", encoding="utf-8")
+            except FileExistsError:
+                continue
+            path = cand
+            break
+        if fh is None:
+            raise FileExistsError(f"cannot find a free name for {path}")
+        self.path = path
+        self._fh = fh
         self._w = csv.writer(self._fh)
         headers = ["time_s"] + [f"{p}_{pid_meta(p).get('name', p).replace(' ', '_')}" for p in self.pids] + ["event"]
         self._w.writerow(headers)
@@ -52,7 +78,7 @@ class CsvLog:
         row = [f"{t:.3f}"]
         for p in self.pids:
             v = values.get(p)
-            row.append("" if v is None else f"{v:.4g}")
+            row.append("" if v is None else _fmt_value(v))
         row.append(event or "")
         self._w.writerow(row)
         self._fh.flush()

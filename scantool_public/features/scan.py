@@ -16,16 +16,50 @@ def _dtc_count(dtcs: dict) -> int:
     return sum(len(dtcs.get(k) or []) for k in ("stored", "pending", "permanent"))
 
 
+NO_ANSWER_TEXT = (
+    "No module answered the scan. Check that the ignition is on and that the "
+    "CAN speed matches the vehicle. This is not a clean result."
+)
+
+
 def run_scan(client: ObdClient) -> dict:
     modules_meta = client.discover_modules()
     modules: list[dict] = []
     merged: dict[str, list[dict]] = {"stored": [], "pending": [], "permanent": []}
     primary_monitor: dict = {}
     freeze = None
+    notes: list[str] = []
+
+    if not modules_meta:
+        # 2026-12-28: nothing answered. Say so; do not report zero codes.
+        return {
+            "answered": False,
+            "dtcs": merged,
+            "live": {},
+            "mil": False,
+            "mil_known": False,
+            "count": 0,
+            "monitor": {},
+            "freeze_frame": None,
+            "modules": [],
+            "notes": [NO_ANSWER_TEXT],
+            "when": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
 
     for meta in modules_meta:
         peer = ObdClient(client.t, txid=meta["txid"], rxid=meta["rxid"])
         dtcs = peer.read_dtcs()
+        for key in getattr(peer, "dtc_incomplete", []) or []:
+            notes.append(
+                f"{meta['label']}: the {key} code list did not arrive complete. "
+                "More codes may be set than are shown."
+            )
+        if "stored" in (getattr(peer, "dtc_unanswered", []) or []):
+            # 2026-12-28: no answer (or a refusal) is not the same as no codes.
+            notes.append(
+                f"{meta['label']}: no answer to the stored code request. "
+                "This is not a clean result."
+            )
         monitor = peer.read_monitor_status(functional=False)
         for key in merged:
             for item in dtcs.get(key) or []:
@@ -33,6 +67,7 @@ def run_scan(client: ObdClient) -> dict:
                 rec["ecu"] = meta["label"]
                 rec["txid"] = meta["txid"]
                 merged[key].append(rec)
+        answered = bool((monitor or {}).get("answered"))
         entry = {
             "txid": meta["txid"],
             "rxid": meta["rxid"],
@@ -40,7 +75,11 @@ def run_scan(client: ObdClient) -> dict:
             "dtcs": dtcs,
             "monitor": monitor,
             "count": _dtc_count(dtcs),
-            "mil": bool((monitor or {}).get("mil")) or bool(dtcs.get("stored")),
+            # 2026-12-28: MIL is the module's own PID 01 bit. A stored code
+            # used to force it on. Only when PID 01 gave no answer is a
+            # stored code taken as the hint, and mil_known says so.
+            "mil": bool(monitor.get("mil")) if answered else bool(dtcs.get("stored")),
+            "mil_known": answered,
         }
         modules.append(entry)
         if meta["txid"] == 0x7E0 or not primary_monitor:
@@ -62,16 +101,19 @@ def run_scan(client: ObdClient) -> dict:
             "text": format_pid(pid, value),
         }
 
-    stored = merged.get("stored") or []
-    mil = bool((primary_monitor or {}).get("mil")) or bool(stored)
+    primary = next((m for m in modules if m["txid"] == 0x7E0), modules[0])
+    mil = any(m["mil"] for m in modules)
     return {
+        "answered": True,
         "dtcs": merged,
         "live": live,
         "mil": mil,
+        "mil_known": bool(primary["mil_known"]),
         "count": _dtc_count(merged),
         "monitor": primary_monitor or {},
         "freeze_frame": freeze,
         "modules": modules,
+        "notes": notes,
         "when": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
 
@@ -100,12 +142,23 @@ def format_report(report: dict, *, identity: dict | None = None) -> str:
         lines.append(f"Module voltage: {v:.2f} V")
     lines.append("")
 
+    if report.get("answered") is False:
+        lines.append(NO_ANSWER_TEXT)
+        return "\n".join(lines).rstrip() + "\n"
+    for note in report.get("notes") or []:
+        lines.append(f"NOTE: {note}")
+    if report.get("notes"):
+        lines.append("")
+
     mods = report.get("modules") or []
     if mods:
         lines.append("Modules")
         for m in mods:
             mon = m.get("monitor") or {}
-            mil = "MIL ON" if m.get("mil") else "MIL off"
+            if m.get("mil_known") is False:
+                mil = "MIL not reported"
+            else:
+                mil = "MIL ON" if m.get("mil") else "MIL off"
             ready = mon.get("ready") or []
             not_ready = mon.get("not_ready") or []
             n_av = len(mon.get("available") or [])
@@ -119,7 +172,10 @@ def format_report(report: dict, *, identity: dict | None = None) -> str:
         lines.append("")
 
     mon = report.get("monitor") or {}
-    if mon:
+    if mon and mon.get("answered") is False:
+        lines.append("I/M readiness: no answer to PID 01 (MIL and monitors not reported)")
+        lines.append("")
+    elif mon:
         ign = mon.get("ignition") or "spark"
         lines.append(
             f"I/M readiness ({ign} ignition): MIL {'ON' if mon.get('mil') else 'off'}  "

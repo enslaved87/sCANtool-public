@@ -160,6 +160,8 @@ def harness(monkeypatch):
 
     monkeypatch.setattr(ecu_bin_extractor, "E92BinExtractor", FakeExtractor)
     monkeypatch.setattr("scantool_public.features.e92_write.time.sleep", lambda *_a, **_k: None)
+    # 2026-12-28: a refused $6B used to spin for the real 60 s erase timeout.
+    monkeypatch.setattr("scantool_public.features.e92_write._erase_timeout", lambda _d: 0.5)
     image = bytes(prepare_image(_image()))
     world = World(image)
     bus = FakeBus(world)
@@ -239,6 +241,9 @@ def test_clone_skip_tail_overlay_when_live_ff(harness, tmp_path):
     (tmp_path / "26647691_SKIP_TAILS.bin").write_bytes(b"\x11" * FLASH_SIZE)
     _OVERLAY_MEMO.clear()
     world.nor[0x11F800 : 0x11F800 + SKIP_TAIL_SIZE] = b"\xff" * SKIP_TAIL_SIZE
+    # 2026-12-28: an EARLY clone is refused at dest 1 when the VIN page past
+    # the 16 KiB the helper erases holds other data. This spare is blank there.
+    world.nor[0x14000:0x1F000] = b"\xff" * 0xB000
     out = execute_write(
         image=bytes(raw),
         path=img_path,

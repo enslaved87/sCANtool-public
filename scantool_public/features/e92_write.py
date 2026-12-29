@@ -4,11 +4,20 @@ One dest at a time on the live helper. Write entire is cal+OS+HAS.
 LATE clone is sector dests 0x0–end except 0x1F000 (left FF). EARLY clone
 is still entire plus VIN 0x10000/0xF000 until EARLY metal repeats those dests.
 HAS dests 0x100000–0x380000 are enabled (HAS_PUBLIC_GO).
+
+2026-12-28 safety pass: every dest is looked up in the tables here (a Dest
+object too); the dest list family is checked against the module's security
+seed; everything that can refuse runs before $6B; blank tails are no longer
+replaced from a module that holds a different build; no reset is sent while
+a boot tile is erased and unproven. EARLY_FULL_CLONE_GO is a bench switch
+and is False.
 """
 
 from __future__ import annotations
 
+import hashlib
 import time
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -59,6 +68,17 @@ def in_ecc_hole(addr: int) -> bool:
             return True
     return False
 READ_N = 2048
+# 2026-12-28: clone text for the blank-tail rule and the VIN page rule. The
+# old lines said blank tails always come from the connected module.
+SKIP_TAIL_SCOPE_TEXT = (
+    "Blank 2 KiB tails of an old skip-tail read are taken from this module "
+    "only where it holds the same build, else from a same-OS "
+    "{OSID}_SKIP_TAILS.bin, else the clone is refused."
+)
+EARLY_VIN_PAGE_NEED_TEXT = (
+    "The spare's VIN page past 0x13FFF must be blank or equal to the image. "
+    "The helper erases only the first 16 KiB of that dest."
+)
 HUNG_KERNEL_MSG = (
     "Hung kernel: power-cycle B+ 8-10 s. Software reset is useless while the helper is silent."
 )
@@ -70,6 +90,22 @@ LATE_WRITE_GO = True
 # LMSR+HSR before each $6B/$6C so leftover select bits cannot over-erase
 # neighbors (HAS H0 2026-09-06). Reset to stock after the last dest.
 ALLOW_REUSE_KERNEL = True
+# 2026-12-28: EARLY full clone list (VIN tiles + low flash, boot compared and
+# never written). Shown on an emulated flash controller only. It has never
+# run on an EARLY module. Nothing in the GUI or any default path sets this.
+# Keep it False in a public build until the bench procedure has been run.
+EARLY_FULL_CLONE_GO = False
+# 2026-12-28: a usable module voltage below this refuses the write before
+# the helper is uploaded. No reading (bare bench module) does not refuse.
+WRITE_MIN_BATTERY_V = 12.0
+# 2026-12-28: the shipped helper build. A blob that does not match is never
+# uploaded. Update this line when write_kernel.bin is rebuilt on purpose.
+WRITE_KERNEL_SHA256 = "dee1799bae628f76918d8082d1e6f889fbea0f8e13d5168c11b32200e1885742"
+# Boot block. A dest below this is boot.
+BOOT_END = 0x10000
+# $6C here hangs the helper. No chunk may touch it.
+NEVER_PROGRAM: tuple[tuple[int, int], ...] = ((0x1F000, 0x1000),)
+PROGRAM_ACK_TIMEOUT_S = 60.0
 
 LogFn = Callable[[str], None]
 
@@ -117,6 +153,12 @@ PROVEN_DESTS: tuple[Dest, ...] = (
 )
 
 
+# 2026-12-28: EARLY full clone list, used only when EARLY_FULL_CLONE_GO is
+# True. Same tiles and order as the LATE low list, without the boot tiles
+# and without shadow. Boot is read and compared, never erased.
+EARLY_CLONE_LOW: tuple[Dest, ...] = tuple(d for d in LATE_CLONE_LOW if d.addr >= BOOT_END)
+
+
 @dataclass
 class WritePlan:
     ok: bool
@@ -124,6 +166,11 @@ class WritePlan:
     image: bytes
     variant: str
     shadow: bytes = b""
+    # 2026-12-28: True when the image has the old reader's blank 2 KiB tails.
+    skip_tail: bool = False
+    # 2026-12-28 (review): True when clone_preflight found the module to hold
+    # the image's build before the first erase of the job.
+    module_same: bool = False
 
 
 @dataclass
@@ -140,6 +187,66 @@ def write_kernel_present() -> bool:
     return WRITE_KERNEL.is_file() and WRITE_KERNEL.stat().st_size > 100
 
 
+def write_kernel_is_shipped_build() -> bool:
+    """2026-12-28: True when the helper blob is byte-for-byte the pinned build."""
+    try:
+        blob = WRITE_KERNEL.read_bytes()
+    except OSError:
+        return False
+    return hashlib.sha256(blob).hexdigest() == WRITE_KERNEL_SHA256
+
+
+def erase_span(addr: int) -> tuple[int, int]:
+    """(base, size) of the one block the helper erases for $6B addr.
+
+    2026-12-28: mirror of select_bits() in write_kernel/main.c. A dest that
+    is longer than this is programmed over flash that was not erased.
+    """
+    a = int(addr)
+    if SHADOW_BASE <= a < SHADOW_BASE + SHADOW_SIZE:
+        return SHADOW_BASE, SHADOW_SIZE
+    if a < 0 or a >= FLASH_SIZE:
+        raise WriteBlocked(f"Refused address 0x{a:X}.")
+    if a < 0x20000:
+        return a & ~0x3FFF, 0x4000
+    if a < 0x40000:
+        return a & ~0xFFFF, 0x10000
+    if a < 0x80000:
+        return a & ~0x1FFFF, 0x20000
+    if a < 0x100000:
+        return a & ~0x3FFFF, 0x40000
+    return a & ~0x7FFFF, 0x80000
+
+
+def _same_dest(a: Dest, b: Dest) -> bool:
+    return a.addr == b.addr and a.size == b.size and bool(a.dual_module) == bool(b.dual_module)
+
+
+def _all_known_dests() -> tuple[Dest, ...]:
+    return PROVEN_DESTS + LATE_CLONE_LOW + (VIN_DEST, SHADOW_DEST)
+
+
+def known_dest(addr: Dest | int, size: int | None = None) -> Dest:
+    """2026-12-28: a dest from this module's own tables, or a refusal.
+
+    Restore and rollback use this, so a caller cannot hand them a made-up
+    address or length.
+    """
+    if isinstance(addr, Dest):
+        for d in _all_known_dests():
+            if _same_dest(d, addr):
+                return d
+        raise WriteBlocked(f"Refused dest 0x{addr.addr:X}: not a listed dest.")
+    try:
+        want = int(addr)
+    except (TypeError, ValueError) as exc:
+        raise WriteBlocked("One dest per kernel.") from exc
+    for d in _all_known_dests():
+        if d.addr == want and (size is None or d.size == size):
+            return d
+    raise WriteBlocked(f"Refused dest 0x{want:X}: not a listed dest.")
+
+
 def dest_covers_flash(dests: tuple[Dest, ...] | list[Dest]) -> bool:
     pos = 0x40000
     for dest in sorted(dests, key=lambda d: d.addr):
@@ -150,8 +257,14 @@ def dest_covers_flash(dests: tuple[Dest, ...] | list[Dest]) -> bool:
 
 
 def dest_by_addr(addr: Dest | int, *, clone: bool = False, late: bool = False) -> Dest:
+    # 2026-12-28: a Dest object used to be returned as given, so a script
+    # could pass any address and length (0x1F000, boot, a wider span). It is
+    # now looked up like an address and must equal the listed dest.
     if isinstance(addr, Dest):
-        return addr
+        found = dest_by_addr(addr.addr, clone=clone, late=late)
+        if not _same_dest(found, addr):
+            raise WriteBlocked(f"Refused dest 0x{addr.addr:X}: not a listed dest.")
+        return found
     if isinstance(addr, (tuple, list)):
         raise WriteBlocked("One dest per kernel.")
     try:
@@ -215,20 +328,40 @@ def find_clone_shadow(image_path: Path | None) -> bytes | None:
     p = Path(image_path)
     if not p.is_file():
         return None
-    cands = [p.with_name(p.stem + "_SHADOW.bin"), p.with_suffix(".shadow.bin")]
-    try:
-        cands.extend(sorted(p.parent.glob("*SHADOW*.bin")))
-    except OSError:
-        pass
-    seen: set[str] = set()
-    for c in cands:
-        key = str(c.resolve()) if c.is_file() else ""
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        if c.stat().st_size == SHADOW_SIZE:
+    for c in (p.with_name(p.stem + "_SHADOW.bin"), p.with_suffix(".shadow.bin")):
+        if c.is_file() and c.stat().st_size == SHADOW_SIZE:
             return c.read_bytes()
+    # 2026-12-28: the folder search used to take the first *SHADOW*.bin by
+    # name, which can be another module's dump. It is used only when every
+    # 16 KiB candidate in the folder holds the same bytes.
+    try:
+        cands = sorted(p.parent.glob("*SHADOW*.bin"))
+    except OSError:
+        cands = []
+    blobs: list[bytes] = []
+    for c in cands:
+        try:
+            if c.is_file() and c.stat().st_size == SHADOW_SIZE:
+                blobs.append(c.read_bytes())
+        except OSError:
+            continue
+    if blobs and all(b == blobs[0] for b in blobs):
+        return blobs[0]
     return None
+
+
+def shadow_dump_usable(shadow: bytes) -> bool:
+    """2026-12-28: False for a dump that would leave an illegal password.
+
+    A blank or zeroed 8-byte password at 0x3DD8 is what a failed read looks
+    like. Programming it removes the module's serial-boot password.
+    """
+    if len(shadow) != SHADOW_SIZE:
+        return False
+    if shadow == b"\xff" * SHADOW_SIZE or shadow == b"\x00" * SHADOW_SIZE:
+        return False
+    pwd = bytes(shadow[0x3DD8 : 0x3DD8 + 8])
+    return pwd not in (b"\xff" * 8, b"\x00" * 8)
 
 
 def clone_dests(*, late: bool = False, shadow: bool = False) -> tuple[Dest, ...]:
@@ -237,6 +370,9 @@ def clone_dests(*, late: bool = False, shadow: bool = False) -> tuple[Dest, ...]
     if late and LATE_FULLCHIP_GO:
         extra = LATE_CLONE_LOW + ((SHADOW_DEST,) if shadow else ())
         return base + extra
+    if not late and EARLY_FULL_CLONE_GO:
+        # 2026-12-28: bench switch. Off in every shipped path.
+        return base + EARLY_CLONE_LOW
     return base + (VIN_DEST,)
 
 
@@ -253,7 +389,7 @@ def clone_scope(*, late: bool = False, shadow: bool = False) -> dict:
                 "VIN tiles 0x10000 / 0x14000 / 0x18000 from the image",
                 "Boot tiles 0xC000 / 0x8000 / 0x4000 / 0x0",
                 "Shadow / NVPWD (16 KiB @ 0xFFC000) when a shadow dump sits next to the image",
-                "R2 skip-tails from live NOR, then same-OS {OSID}_SKIP_TAILS.bin if live is FF",
+                SKIP_TAIL_SCOPE_TEXT,
             ),
             "does_not_write": (
                 "4 KiB at 0x1F000 — left erased FF (helper does not complete that dest)",
@@ -272,9 +408,41 @@ def clone_scope(*, late: bool = False, shadow: bool = False) -> dict:
             "summary": (
                 "LATE clone writes the chip except 4 KiB at 0x1F000 (left FF) "
                 "and the immobilizer/BCM. Shadow/NVPWD is cloned when a 16 KiB "
-                "shadow dump sits next to the image. R2 skip-tails come from live "
-                "NOR, then {OSID}_SKIP_TAILS.bin if live is FF. The spare must "
+                "shadow dump sits next to the image. " + SKIP_TAIL_SCOPE_TEXT + " The spare must "
                 "already be LATE E92."
+            ),
+        }
+    if EARLY_FULL_CLONE_GO:
+        # 2026-12-28: bench switch text. Says what is and is not proven.
+        return {
+            "full_chip": False,
+            "late": False,
+            "dests": dests,
+            "writes": (
+                "Calibration, OS, and HAS (same as Write entire)",
+                "Low flash 0x1C000 (12 KiB), 0x20000, 0x30000",
+                "VIN tiles 0x10000 / 0x14000 / 0x18000 from the image",
+            ),
+            "does_not_write": (
+                "Boot block (0x00000–0x0FFFF) — read and compared; the clone "
+                "is refused when it differs from the image",
+                "4 KiB at 0x1F000 — left erased FF (helper does not complete that dest)",
+                "Shadow / NVPWD — not cloned on EARLY",
+                "Immobilizer / BCM — a different module on the vehicle",
+            ),
+            "need": (
+                "The spare must already be EARLY E92 with the same boot block as the image.",
+                "After clone, pair the vehicle BCM or the engine may not start.",
+            ),
+            "impossible": (
+                "The low flash and VIN tile dests are not proven on an EARLY module. "
+                "They were run on an emulated flash controller only.",
+                "A different-family module cannot be turned into this one.",
+            ),
+            "summary": (
+                "EARLY bench clone: not proven on an EARLY module. Writes calibration, "
+                "OS, HAS, VIN tiles and low flash. Boot is compared, not written. "
+                "0x1F000 is left FF. Shadow is not cloned."
             ),
         }
     return {
@@ -296,6 +464,7 @@ def clone_scope(*, late: bool = False, shadow: bool = False) -> dict:
         "need": (
             "The spare must already be the same EARLY or LATE E92 family.",
             "The spare does not need the same OS ID or VIN — those come from the image.",
+            EARLY_VIN_PAGE_NEED_TEXT,
             "After clone, pair the vehicle BCM or the engine may not start.",
         ),
         "impossible": (
@@ -305,8 +474,7 @@ def clone_scope(*, late: bool = False, shadow: bool = False) -> dict:
         "summary": (
             "EARLY clone is not a full-chip copy. It writes calibration, OS, HAS, "
             "and VIN from the image. LATE clone writes boot plus the rest of the "
-            "chip except 0x1F000 and immobilizer/BCM. R2 skip-tails come from live "
-            "NOR, then {OSID}_SKIP_TAILS.bin if live is FF. The spare must already "
+            "chip except 0x1F000 and immobilizer/BCM. " + SKIP_TAIL_SCOPE_TEXT + " The spare must already "
             "be the same family."
         ),
     }
@@ -523,9 +691,6 @@ def find_skip_tail_overlay(image: bytes, image_path: Path | None = None) -> byte
             parent = str((p.parent if p.is_file() or p.suffix else p).resolve())
         except OSError:
             parent = str(p)
-    memo_key = f"{os_ascii}|{parent}"
-    if memo_key in _OVERLAY_MEMO:
-        return _OVERLAY_MEMO[memo_key]
     name = f"{os_ascii}_SKIP_TAILS.bin"
     dirs: list[Path] = []
     if image_path is not None:
@@ -546,11 +711,42 @@ def find_skip_tail_overlay(image: bytes, image_path: Path | None = None) -> byte
         if key in seen or not c.is_file():
             continue
         seen.add(key)
-        if c.stat().st_size >= FLASH_SIZE:
-            found = c.read_bytes()[:FLASH_SIZE]
+        st = c.stat()
+        if st.st_size >= FLASH_SIZE:
+            # 2026-12-28: the memo used to be keyed by OS and folder only, so
+            # a file added or replaced while the program was open was never
+            # seen. Keyed by path, size and time now. A miss is not cached.
+            memo_key = f"{key}|{st.st_size}|{st.st_mtime_ns}"
+            if memo_key not in _OVERLAY_MEMO:
+                _OVERLAY_MEMO.clear()
+                _OVERLAY_MEMO[memo_key] = c.read_bytes()[:FLASH_SIZE]
+            found = _OVERLAY_MEMO[memo_key]
             break
-    _OVERLAY_MEMO[memo_key] = found
+    del parent
     return found
+
+
+def _tail_context(buf: bytes, dest: Dest, tail: int) -> bytes:
+    """Bytes of the 64 KiB window before a tail, as far as the dest holds them."""
+    lo = max(dest.addr, tail - SKIP_TAIL_OFF)
+    return bytes(buf[lo - dest.addr : tail - dest.addr])
+
+
+def _windows_equal(a: bytes, b: bytes, lo: int, hi: int) -> bool:
+    """Two full images are equal from lo to hi, the ...F800 tails left out."""
+    return len(a) == len(b) and all(
+        a[p : p + SKIP_TAIL_OFF] == b[p : p + SKIP_TAIL_OFF] for p in range(lo, hi, 0x10000)
+    )
+
+
+def _no_tail_source_text(dest: Dest, tail: int) -> str:
+    return (
+        f"{dest.name}: the image has no data for 2 KiB at 0x{tail:X} "
+        "(old skip-tail read) and neither this module nor a "
+        "{OSID}_SKIP_TAILS.bin is shown to hold the same build there. Put a "
+        "complete same-OS read next to the image under that name, or use a "
+        "complete read. Nothing was erased."
+    )
 
 
 def splice_skip_tails(
@@ -559,16 +755,42 @@ def splice_skip_tails(
     preread: bytes,
     log: LogFn,
     overlay: bytes | None = None,
+    *,
+    skip_tail_image: bool = True,
+    image: bytes = b"",
+    module_same: bool = False,
 ) -> bytes:
-    """Fill R2 …F800 holes from live NOR, then same-OS overlay if live is FF.
+    """Fill the old reader's blank …F800 tails. Raises before anything is erased.
 
     Never program 0x1F800 (mute dest). Overlay is omitted kernel data from
     other dumps of this OS, not invented bytes.
+
+    2026-12-28: a blank tail used to be replaced by whatever the connected
+    module held there, whatever its contents. A complete image has 8 to 16
+    tails that really are blank, so those got bytes from the old flash, and
+    a skip-tail image cloned onto a module with a different OS got 2 KiB of
+    the old OS in every 64 KiB. Rules now:
+      - complete image (skip_tail_image False): nothing is replaced.
+      - live flash is used only when the whole module was found to hold this
+        build before the first erase (module_same) and the bytes before the
+        tail are equal. Equal bytes before the tail are not enough: images of
+        different builds here share them and differ in the tail, boot too.
+      - else the same-OS overlay, when it has data there. For the boot tail
+        the overlay must hold the same boot block.
+      - else FF, when the module or the overlay is shown to hold this build
+        and is blank there.
+      - else the write is refused.
+    A blank window before the tail is no proof that the tail is blank: real
+    images hold data at 0xBF800 and 0x3FF800 behind 62 blank KiB.
     """
     if len(payload) != dest.size or len(preread) != dest.size:
         raise WriteBlocked(
             f"{dest.name} splice size payload={len(payload)} preread={len(preread)}"
         )
+    if not skip_tail_image:
+        return bytes(payload)
+    ov_boot = bool(overlay) and _windows_equal(image, overlay, 0, BOOT_END)
+    ov_os = bool(overlay) and _windows_equal(image, overlay, 0xC0000, FLASH_SIZE)
     buf = bytearray(payload)
     n = 0
     for tail in skip_tail_windows(dest.addr, dest.addr + dest.size):
@@ -578,21 +800,108 @@ def splice_skip_tails(
         if not _tail_is_reader_hole(bytes(buf[off : off + SKIP_TAIL_SIZE]), tail):
             continue
         live = preread[off : off + SKIP_TAIL_SIZE]
-        src = live
-        origin = "live NOR"
-        if _tail_is_reader_hole(live, tail) and overlay and tail + SKIP_TAIL_SIZE <= len(overlay):
+        ctx = _tail_context(payload, dest, tail)
+        live_ok = module_same and _tail_context(preread, dest, tail) == ctx
+        ov = b""
+        if overlay and len(overlay) == FLASH_SIZE:
             ov = overlay[tail : tail + SKIP_TAIL_SIZE]
-            if not _tail_is_reader_hole(ov, tail):
-                src = ov
-                origin = "OS overlay"
+        ov_data = bool(ov) and not _tail_is_reader_hole(ov, tail)
+        ov_ok = bool(ov) and (
+            ov_boot
+            if tail < BOOT_END
+            else ov_os and overlay[max(dest.addr, tail - SKIP_TAIL_OFF) : tail] == ctx
+        )
+        if live_ok and not _tail_is_reader_hole(live, tail):
+            src, origin = live, "live NOR"
+        elif ov_data and (ov_ok or tail >= BOOT_END):
+            src, origin = ov, "OS overlay"
+        elif live_ok:
+            src, origin = live, "live NOR"
+        elif ov_ok:
+            src, origin = ov, "OS overlay"
+        else:
+            raise WriteBlocked(_no_tail_source_text(dest, tail))
         buf[off : off + SKIP_TAIL_SIZE] = src
         n += 1
         if src == b"\xff" * SKIP_TAIL_SIZE:
-            log(f"  skip-tail 0x{tail:X} is FF in image and live")
+            log(f"  skip-tail 0x{tail:X} is FF in image and in {origin}")
         else:
             log(f"  skip-tail 0x{tail:X} filled from {origin}")
     if n:
         log(f"  spliced {n} skip-tail(s) on {dest.name}")
+    return bytes(buf)
+
+
+def overprogram_conflict(dest: Dest, preread: bytes, payload: bytes) -> int | None:
+    """First address that would be programmed over live data without an erase.
+
+    2026-12-28: the helper erases one block per $6B (erase_span). A dest
+    longer than that block (the 60 KiB VIN dest: 16 KiB erased) programs
+    the rest over what is there. Flash only clears bits, so differing data
+    turns into a mix of both and the restore cannot put it back. Each
+    8-byte word past the erased block must be blank or already equal.
+    """
+    base, span = erase_span(dest.addr)
+    if base != dest.addr:
+        return dest.addr
+    start = base + span - dest.addr
+    blank = b"\xff" * 8
+    for off in range(start, dest.size, 8):
+        live = preread[off : off + 8]
+        if live != blank and live != payload[off : off + 8]:
+            return dest.addr + off
+    return None
+
+
+def build_payload(
+    plan: "WritePlan",
+    dest: Dest,
+    preread: bytes,
+    log: LogFn,
+    *,
+    clone: bool = False,
+    image_path: Path | None = None,
+) -> bytes:
+    """Everything that will be programmed into dest. No bus traffic.
+
+    2026-12-28: this ran after the erase. A refusal here (splice, shadow
+    size, overlay file error) left a blank dest to be put back. It now runs
+    before $6B.
+    """
+    if dest.addr == SHADOW_DEST.addr:
+        payload = bytes(plan.shadow)
+        if len(payload) != dest.size:
+            raise WriteBlocked("Shadow/NVPWD payload missing.")
+        return payload
+    payload = bytes(plan.image[dest.addr : dest.addr + dest.size])
+    if len(payload) != dest.size or dest.size % CHUNK:
+        raise WriteBlocked(f"{dest.name} payload {len(payload)} != {dest.size}")
+    overlay = (
+        find_skip_tail_overlay(plan.image, image_path)
+        if clone and plan.skip_tail
+        else None
+    )
+    payload = splice_skip_tails(
+        payload,
+        dest,
+        preread,
+        log,
+        overlay=overlay,
+        skip_tail_image=bool(clone and plan.skip_tail),
+        image=plan.image,
+        module_same=plan.module_same,
+    )
+    buf = bytearray(payload)
+    if dest.addr <= MAS_55AA_OFF < dest.addr + dest.size:
+        off = MAS_55AA_OFF - dest.addr
+        buf[off : off + 2] = MAS_55AA
+    # 2026-12-28: the two 8-byte ECC holes are never read back, so they are
+    # never programmed either. They used to get whatever the file held.
+    for lo, n in _skip_ranges(dest.addr, dest.addr + dest.size):
+        buf[lo - dest.addr : lo - dest.addr + n] = b"\xff" * n
+    for lo, n in NEVER_PROGRAM:
+        if lo < dest.addr + dest.size and dest.addr < lo + n:
+            raise WriteBlocked(f"{dest.name} overlaps 0x{lo:X}, which is never programmed.")
     return bytes(buf)
 
 
@@ -647,6 +956,7 @@ def plan_write(
     seed_len: int = 0,
     clone: bool = False,
     shadow: bytes = b"",
+    late: bool | None = None,
 ) -> WritePlan:
     if dest is None:
         raise WriteBlocked("One dest per kernel.")
@@ -662,22 +972,38 @@ def plan_write(
         kind = "early"
     else:
         raise WriteBlocked("Flash write is EARLY or LATE E92 only.")
-    if isinstance(dest, Dest):
-        chosen = dest
-    else:
-        chosen = dest_by_addr(dest, clone=clone, late=(kind == "late"))
+    # 2026-12-28: a Dest object is checked against the dest list like an
+    # address. `late` picks the clone list when the caller's variant word
+    # does not (the GUI always says "early" and passes late separately).
+    late_list = (kind == "late") if late is None else bool(late)
+    chosen = dest_by_addr(dest, clone=clone, late=late_list)
     prepared = prepare_image(
         image,
         mas_marker=(kind == "early" and not clone),
         splice_skip_tails=clone,
     )
+    holes = skip_tail_holes(image)
+    skip_tail = any(a in holes for a in SKIP_TAIL_CLASS)
     sh = bytes(shadow) if shadow else b""
     if chosen.addr == SHADOW_DEST.addr and len(sh) != SHADOW_SIZE:
         raise WriteBlocked(
             "Shadow/NVPWD clone needs a 16 KiB shadow dump next to the image."
         )
+    if sh and (chosen.addr == SHADOW_DEST.addr or (clone and late_list)):
+        # 2026-12-28: a blank or zeroed dump is a failed read. Checked on
+        # every dest of a LATE clone, so the job is refused at dest 1 and
+        # not after the boot tiles, where a refusal means a full rollback.
+        if not shadow_dump_usable(sh):
+            raise WriteBlocked(
+                "Shadow/NVPWD dump has a blank password. It is not programmed."
+            )
     return WritePlan(
-        ok=True, dests=(chosen,), image=prepared, variant=kind, shadow=sh
+        ok=True,
+        dests=(chosen,),
+        image=prepared,
+        variant=kind,
+        shadow=sh,
+        skip_tail=skip_tail,
     )
 
 
@@ -723,6 +1049,85 @@ def abort_restore_plan(
     return "none"
 
 
+# 2026-12-28: per-bus notes for one helper session. Family is what the
+# module's security seed said at upload. It dies with the
+# bus object.
+_JOB_STATE: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_JOB_STATE_BY_ID: dict[int, dict] = {}
+# 2026-12-28 (review): the same boot list for the whole program. The GUI
+# opens a new bus for the next job, so a list on the bus alone is forgotten
+# and the next click would reset a module whose boot is erased. Emptied when
+# a module answers from its own software or takes a new helper.
+_BOOT_UNPROVEN: dict[int, str] = {}
+
+
+def _job_state(bus) -> dict:
+    if bus is None:
+        return {}
+    try:
+        st = _JOB_STATE.get(bus)
+        if st is None:
+            st = {}
+            _JOB_STATE[bus] = st
+        return st
+    except TypeError:
+        return _JOB_STATE_BY_ID.setdefault(id(bus), {})
+
+
+def _mark_boot_unsafe(dest: Dest) -> None:
+    if dest.addr < BOOT_END:
+        _BOOT_UNPROVEN[dest.addr] = dest.name
+
+
+def _clear_boot_unsafe(dest: Dest) -> None:
+    _BOOT_UNPROVEN.pop(dest.addr, None)
+
+
+def boot_unsafe_note() -> str:
+    """Text for the user when a boot tile is erased and not proven good."""
+    names = list(_BOOT_UNPROVEN.values())
+    if not names:
+        return ""
+    return (
+        f" BOOT IS NOT COMPLETE ({', '.join(names)}). The reset was not sent. "
+        "Do NOT power off or key off: the module may not start again. "
+        "Keep B+ on and get help before doing anything else."
+    )
+
+
+def _hung_text() -> str:
+    """2026-12-28 (review): never tell the user to power-cycle while a boot
+    tile is unproven."""
+    return boot_unsafe_note().strip() or HUNG_KERNEL_MSG
+
+
+def _module_family(ext) -> str:
+    """'early' or 'late' from the security seed the module gave, else ''."""
+    name = str(getattr(getattr(ext, "variant", None), "name", "") or "").lower()
+    return name if name in ("early", "late") else ""
+
+
+def _battery_gate(ext, log: LogFn) -> None:
+    """2026-12-28: refuse on a usable voltage reading below the floor."""
+    read = getattr(ext, "read_battery_voltage_v", None)
+    if read is None:
+        return
+    try:
+        v = read()
+    except Exception as exc:
+        log(f"battery: no reading ({exc})")
+        return
+    if v is None or v < 1.0:
+        log("battery: the module gave no usable voltage. Not checked.")
+        return
+    log(f"battery: {v:.1f} V")
+    if v < WRITE_MIN_BATTERY_V:
+        raise WriteBlocked(
+            f"Module voltage {v:.1f} V is below {WRITE_MIN_BATTERY_V:.1f} V. "
+            "Charge the battery or connect a supply. Nothing was erased."
+        )
+
+
 def restore_preread(
     bus,
     dest: Dest,
@@ -734,8 +1139,13 @@ def restore_preread(
     """Write preread back. Dirty dests are erased first — AND-only NOR."""
     if plan == "none":
         return
+    # 2026-12-28: only a listed dest is ever erased or programmed here.
+    dest = known_dest(dest)
+    if len(preread) != dest.size:
+        raise WriteBlocked(f"{dest.name} preread {len(preread)} != {dest.size}")
     if plan == "erase_then_program":
         log(f"$6B {dest.name} before preread restore (AND-only NOR)")
+        _mark_boot_unsafe(dest)
         erase_dest(bus, dest.addr, log, timeout_s=_erase_timeout(dest))
         time.sleep(0.4)
         for addr in blank_probe_addrs(dest):
@@ -747,7 +1157,15 @@ def restore_preread(
     elif plan != "program":
         raise WriteBlocked(f"unknown abort restore plan {plan!r}")
     log(f"$6C {dest.name} from preread after fault")
+    _mark_boot_unsafe(dest)
     program_payload(bus, dest, preread, log)
+    # 2026-12-28: "restored" used to mean "the frames were sent". The dest
+    # is read back now (up to 128 KiB) before it is called restored.
+    if dest.size <= 0x20000:
+        back = _read_again(lambda: _read_mem_dest(ext, dest), dest.size)
+        if not _payload_cmp(back, preread, dest):
+            raise WriteBlocked(f"{dest.name} preread restore did not read back")
+    _clear_boot_unsafe(dest)
 
 
 def kernel_reset_allowed(kernel_alive: bool) -> bool:
@@ -824,10 +1242,27 @@ def chunk_host_s() -> float:
     return CMD_GAP_S + frames * FRAME_GAP_S + bursts * BURST_GAP_S
 
 
+def _assert_chunk_addr(addr: int) -> None:
+    """2026-12-28: last line of defence under every $6C.
+
+    The dest tables keep 0x1F000 out. This keeps it out when a caller
+    reaches program_4k or program_payload directly.
+    """
+    a = int(addr)
+    in_flash = 0 <= a and a + CHUNK <= FLASH_SIZE
+    in_shadow = SHADOW_BASE <= a and a + CHUNK <= SHADOW_BASE + SHADOW_SIZE
+    if a % CHUNK or not (in_flash or in_shadow):
+        raise WriteBlocked(f"Refused $6C address 0x{a:X}.")
+    for lo, n in NEVER_PROGRAM:
+        if lo < a + CHUNK and a < lo + n:
+            raise WriteBlocked(f"Refused $6C 0x{a:X}: 0x{lo:X} is never programmed.")
+
+
 def program_4k(bus, addr: int, chunk: bytes, log: LogFn) -> None:
     """$6C 4 KiB: send every data frame, then one SCPB ack."""
     if len(chunk) != CHUNK:
         raise WriteBlocked(f"chunk {len(chunk)} != {CHUNK}")
+    _assert_chunk_addr(addr)
     _raw_send(bus, _sf(bytes([0x6C]) + addr.to_bytes(4, "big")))
     time.sleep(CMD_GAP_S)
     for i in range(0, CHUNK, 8):
@@ -835,10 +1270,12 @@ def program_4k(bus, addr: int, chunk: bytes, log: LogFn) -> None:
         time.sleep(FRAME_GAP_S)
         if ((i // 8) % BURST_EVERY) == BURST_EVERY - 1:
             time.sleep(BURST_GAP_S)
-    _wait_ack(bus, addr, 60.0, log)
+    _wait_ack(bus, addr, PROGRAM_ACK_TIMEOUT_S, log)
 
 
 def erase_dest(bus, addr: int, log: LogFn, timeout_s: float = 60.0) -> None:
+    # 2026-12-28: $6B goes only to the first address of a listed dest.
+    known_dest(int(addr))
     _raw_send(bus, _sf(bytes([0x6B]) + addr.to_bytes(4, "big")))
     _wait_ack(bus, addr, timeout_s, log)
 
@@ -922,7 +1359,18 @@ def _read_mem(ext, addr: int, n: int) -> bytes:
     return bytes(out)
 
 
+def _read_again(read: Callable[[], bytes], n: int) -> bytes:
+    """2026-12-28 (review): one more try when a verify read is short.
+
+    One lost frame used to end the job with this dest on the new image and
+    the others rolled back, or with a good boot tile called unproven.
+    """
+    out = read()
+    return out if len(out) == n else read()
+
+
 def program_payload(bus, dest: Dest, payload: bytes, log: LogFn) -> None:
+    dest = known_dest(dest)  # 2026-12-28: listed dests only
     if len(payload) != dest.size:
         raise WriteBlocked(f"{dest.name} payload {len(payload)} != {dest.size}")
     for off in range(0, dest.size, CHUNK):
@@ -954,14 +1402,24 @@ def rollback_committed_dests(bus, items: list, ext, log: LogFn) -> tuple[int, in
     )
     restored = 0
     for dest, blob in reversed(list(items)):
-        if not isinstance(dest, Dest):
-            dest = dest_by_addr(dest)
+        # 2026-12-28: an address was looked up in the non-clone list only,
+        # so a clone dest given as a number raised out of the rollback and
+        # skipped everything after it, the reset included. Any listed dest
+        # is found now, by address and preread length.
+        try:
+            if isinstance(dest, Dest):
+                dest = known_dest(dest)
+            else:
+                dest = known_dest(dest, len(blob) if blob else None)
+        except WriteBlocked as exc:
+            log(f"rollback skip: {exc}")
+            return restored, len(items) - restored
         if not blob or len(blob) != dest.size:
             log(f"rollback skip {dest.name}: no preread")
             return restored, len(items) - restored
         try:
             if ext is None or not ext.is_kernel_alive(0.5):
-                log(f"rollback {dest.name} skipped. {HUNG_KERNEL_MSG}")
+                log(f"rollback {dest.name} skipped. {_hung_text()}")
                 return restored, len(items) - restored
             log(f"rollback {dest.name} from preread")
             restore_preread(bus, dest, blob, "erase_then_program", ext, log)
@@ -975,6 +1433,10 @@ def rollback_committed_dests(bus, items: list, ext, log: LogFn) -> tuple[int, in
 def _rollback_note(restored: int, skipped: int, had_committed: bool) -> str:
     if not had_committed:
         return ""
+    note = boot_unsafe_note()
+    if skipped and note:
+        # 2026-12-28 (review): the text below says "power-cycle".
+        return f" Rolled back {restored} dest(s); {skipped} still on the new image.{note}"
     if skipped:
         return (
             f" Rolled back {restored} dest(s); {skipped} still on the new image. "
@@ -988,9 +1450,15 @@ def reset_to_stock_best_effort(bus, log: LogFn) -> None:
     """$11 from a live W1. Used when a multi-dest job aborts with the helper still up."""
     if bus is None:
         return
+    # 2026-12-28: a reset with an erased boot tile is the end of the module.
+    note = boot_unsafe_note()
+    if note:
+        log(note.strip())
+        return
     try:
         _raw_send(bus, _sf(bytes([0x11, 0x01])))
         time.sleep(2.0)
+        _job_state(bus).pop("family", None)
     except Exception as exc:
         log(f"reset: {exc}")
 
@@ -1002,12 +1470,20 @@ def _try_reset_to_stock(ext, bus, log: LogFn) -> None:
             alive = bool(ext.is_kernel_alive(0.5))
         except Exception:
             alive = False
+    # 2026-12-28: the tool used to reset the module right after logging
+    # "do not key-off" for a boot tile it could not put back.
+    note = boot_unsafe_note()
+    if note:
+        log(note.strip())
+        return
     if not kernel_reset_allowed(alive):
         log(HUNG_KERNEL_MSG)
         return
     try:
         _raw_send(bus, _sf(bytes([0x11, 0x01])))
         time.sleep(2.0)
+        _job_state(bus).pop("family", None)
+        _job_state(bus).pop("boot_same", None)
     except Exception as exc:
         log(f"reset: {exc}")
     if ext is not None:
@@ -1015,6 +1491,107 @@ def _try_reset_to_stock(ext, bus, log: LogFn) -> None:
             ext.recover_to_stock()
         except Exception as exc:
             log(f"recover: {exc}")
+
+
+def clone_preflight(
+    ext,
+    plan: "WritePlan",
+    dests: tuple[Dest, ...],
+    log: LogFn,
+    image_path: Path | None = None,
+) -> bool:
+    """Refuse a clone at dest 1 when a later dest is certain to be refused.
+
+    2026-12-28: a refusal at a later dest rolls back every dest already
+    written, which is more erases for nothing. Two cheap reads find the two
+    refusals this pass added before the first erase of the job:
+      - a dest longer than its erased block (the 60 KiB VIN dest): read the
+        part that is not erased and run the same check the dest runs.
+      - a skip-tail image: read 64 bytes before each blank tail, and the
+        boot block when it is in the list. True is returned when all of it
+        equals the image: only then may a dest use the module's own tails.
+    """
+    image = plan.image
+    for d in dests:
+        if d.addr == SHADOW_DEST.addr:
+            continue
+        base, span = erase_span(d.addr)
+        if base == d.addr and d.size > span:
+            lo, n = base + span, d.size - span
+            live = _read_mem(ext, lo, n)
+            if len(live) != n:
+                raise WriteBlocked(
+                    f"{d.name}: could not read 0x{lo:X}–0x{lo + n - 1:X} before the "
+                    "first erase. Nothing was erased."
+                )
+            blank = b"\xff" * 8
+            for off in range(0, n, 8):
+                word = live[off : off + 8]
+                if word != blank and word != image[lo + off : lo + off + 8]:
+                    raise WriteBlocked(
+                        f"{d.name}: the helper erases only 0x{base:X}–0x{base + span - 1:X} "
+                        f"of this dest. The module holds data at 0x{lo + off:X} that "
+                        "differs from the image and would be programmed over without "
+                        "an erase. Nothing was erased."
+                    )
+    if not plan.skip_tail:
+        return False
+    overlay = find_skip_tail_overlay(image, image_path)
+    ov_boot = bool(overlay) and _windows_equal(image, overlay, 0, BOOT_END)
+    ov_os = bool(overlay) and _windows_equal(image, overlay, 0xC0000, FLASH_SIZE)
+    first_other = -1
+    unfilled: list[tuple[Dest, int]] = []
+    if any(d.addr < BOOT_END for d in dests):
+        if _read_mem(ext, 0, SKIP_TAIL_OFF) != image[:SKIP_TAIL_OFF]:
+            first_other = 0
+    for d in dests:
+        if d.addr == SHADOW_DEST.addr:
+            continue
+        for tail in skip_tail_windows(d.addr, d.addr + d.size):
+            if tail == MUTE_SKIP_TAIL:
+                continue
+            if not _tail_is_reader_hole(bytes(image[tail : tail + SKIP_TAIL_SIZE]), tail):
+                continue
+            ctx = _tail_context(image[d.addr : d.addr + d.size], d, tail)
+            if ctx != b"\xff" * len(ctx) and first_other < 0:
+                if _read_mem(ext, tail - 64, 64) != ctx[-64:]:
+                    first_other = tail
+            ov = overlay[tail : tail + SKIP_TAIL_SIZE] if overlay else b""
+            ov_data = bool(ov) and not _tail_is_reader_hole(ov, tail)
+            if tail < BOOT_END:
+                usable = ov_boot
+            else:
+                usable = ov_data or (
+                    ov_os and overlay[max(d.addr, tail - SKIP_TAIL_OFF) : tail] == ctx
+                )
+            if not usable:
+                unfilled.append((d, tail))
+    if first_other >= 0 and unfilled:
+        raise WriteBlocked(_no_tail_source_text(*unfilled[0]))
+    log("clone preflight: skip-tail sources found for every dest")
+    return first_other < 0
+
+
+def _boot_matches_image(ext, plan: "WritePlan", log: LogFn) -> bool:
+    """Read the boot block through the helper and compare it with the image.
+
+    Used only by the EARLY bench clone. Reads, never writes. In a skip-tail
+    image the last 2 KiB of boot is blank in the file and is not compared.
+    """
+    want = bytes(plan.image[:BOOT_END])
+    got = _read_mem(ext, 0, BOOT_END)
+    if len(got) != BOOT_END:
+        log(f"boot compare: $23 returned {len(got)} B of {BOOT_END}")
+        return False
+    end = BOOT_END
+    if plan.skip_tail and want[SKIP_TAIL_OFF:] == b"\xff" * SKIP_TAIL_SIZE:
+        end = SKIP_TAIL_OFF
+    same = got[:end] == want[:end]
+    log(
+        "boot compare: module boot block "
+        + ("equals the image (not written)" if same else "differs from the image")
+    )
+    return same
 
 
 def execute_write(
@@ -1084,12 +1661,18 @@ def execute_write(
         seed_len=seed_len,
         clone=clone,
         shadow=bytes(_kwargs.get("shadow") or b""),
+        late=late_hint if clone else None,
     )
     if len(plan.dests) != 1:
         raise WriteBlocked("One dest per kernel.")
     dest = plan.dests[0]
     if not write_kernel_present():
         raise WriteBlocked(f"Write kernel missing: {WRITE_KERNEL}")
+    if not write_kernel_is_shipped_build():
+        # 2026-12-28: only the pinned helper build is ever uploaded.
+        raise WriteBlocked(
+            f"Write kernel {WRITE_KERNEL.name} is not the shipped build. Not uploaded."
+        )
 
     from scantool_public.transport.adapter import open_raw_bus
     from scantool_public.transport.catalog import supports_e92_read as _raw_ok
@@ -1108,6 +1691,7 @@ def execute_write(
     verified = False
     dirty = False
     allow_restore = True
+    stale_helper = False
     preread = b""
     done = 0
     try:
@@ -1131,11 +1715,12 @@ def execute_write(
             try:
                 if ext is None or not ext.is_kernel_alive(0.5):
                     _log(
-                        f"{dest.name} abort restore skipped (kernel not alive). {HUNG_KERNEL_MSG}"
+                        f"{dest.name} abort restore skipped (kernel not alive). {_hung_text()}"
                     )
                     return
                 _log(f"{dest.name} abort restore plan={plan}")
                 restore_preread(bus, dest, preread, plan, ext, _log)
+                _clear_boot_unsafe(dest)
             except Exception as rec:
                 _log(
                     f"abort restore failed — {dest.name} may be blank. "
@@ -1165,9 +1750,19 @@ def execute_write(
         except Exception:
             alive = False
         if alive and not reuse_kernel:
+            # 2026-12-28 (review): this refusal used to end in a reset. The
+            # helper may be there because the last job stopped with a boot
+            # tile erased, and then the reset is the end of the module.
+            stale_helper = True
+            if boot_unsafe_note():
+                raise WriteBlocked("A kernel is already in SRAM.")
             raise WriteBlocked(
-                "A kernel is already in SRAM. Power-cycle B+ 8–10 s and wait for stock VIN."
+                "A kernel is already in SRAM. If the last write stopped inside a "
+                "boot tile, do not power off and get help. Otherwise power-cycle "
+                "B+ 8–10 s and wait for stock VIN."
             )
+        job = _job_state(bus)
+        fresh = not (alive and reuse_kernel)
         if alive and reuse_kernel:
             _log(f"reusing live write kernel for {dest.name}")
             tick(f"Reusing write kernel for {dest.name}", 3)
@@ -1182,11 +1777,61 @@ def execute_write(
                 _log(f"image check: {w}")
             if warns and not allow_image_mismatch:
                 raise WriteBlocked("Image does not match this ECU. " + " ".join(warns))
+            _battery_gate(ext, _log)
             tick(f"Uploading write kernel for {dest.name}", 3)
+            job.pop("family", None)
+            job.pop("boot_same", None)
+            job.pop("module_same", None)
             if not ext.upload_kernel(require_early=False):
                 raise WriteBlocked("Write kernel did not start.")
+            job["family"] = _module_family(ext)
+            if vin or osid:
+                # The module ran its own software just now, so its boot is good.
+                _BOOT_UNPROVEN.clear()
         if _unsupported_write_target(plan.variant, getattr(ext, "_cached_vin", "") or ""):
             raise WriteBlocked("Write refused for this module.")
+        # 2026-12-28: the family that picks the dest list came from the
+        # caller only (the GUI derives it from the VIN model year, and
+        # always passes variant "early"). It is checked here against what
+        # the module's own security seed said at upload: 2 bytes is EARLY,
+        # 5 bytes is LATE. A LATE list (boot and low flash) never runs on a
+        # module that answered as EARLY, and the two GO switches now mean
+        # the module, not the caller's word.
+        family = str(job.get("family") or "")
+        if family == "early" and not EARLY_WRITE_GO:
+            raise WriteBlocked("EARLY write is not enabled.")
+        if family == "late" and not LATE_WRITE_GO:
+            raise WriteBlocked("LATE write is not enabled.")
+        if clone and late_hint and LATE_FULLCHIP_GO and family != "late":
+            raise WriteBlocked(
+                "LATE clone refused: this module did not answer as LATE "
+                f"(security family: {family or 'not established'}). "
+                "The LATE dest list writes boot. Nothing was erased."
+            )
+        if clone and not late_hint and EARLY_FULL_CLONE_GO:
+            if family != "early":
+                raise WriteBlocked(
+                    "EARLY bench clone refused: this module did not answer as "
+                    f"EARLY (security family: {family or 'not established'}). "
+                    "Nothing was erased."
+                )
+            if fresh:
+                job["boot_same"] = _boot_matches_image(ext, plan, _log)
+            if not job.get("boot_same"):
+                raise WriteBlocked(
+                    "EARLY bench clone refused: the boot block on this module "
+                    "is not the boot block in the image, and this tool does "
+                    "not write the EARLY boot block. Nothing was erased."
+                )
+        if fresh and clone:
+            job["module_same"] = clone_preflight(
+                ext,
+                plan,
+                clone_dests(late=late_hint, shadow=False),
+                _log,
+                Path(path) if path else None,
+            )
+        plan.module_same = bool(clone and job.get("module_same"))
         if stop():
             raise WriteBlocked("Write cancelled.")
 
@@ -1208,8 +1853,30 @@ def execute_write(
             buf[off : off + 2] = MAS_55AA
             preread = bytes(buf)
 
+        # 2026-12-28: everything that can refuse runs before $6B. The
+        # payload used to be built after the erase.
+        payload = build_payload(
+            plan,
+            dest,
+            preread,
+            _log,
+            clone=clone,
+            image_path=Path(path) if path else None,
+        )
+        bad = overprogram_conflict(dest, preread, payload)
+        if bad is not None:
+            base, span = erase_span(dest.addr)
+            raise WriteBlocked(
+                f"{dest.name}: the helper erases only 0x{base:X}–0x{base + span - 1:X} "
+                f"of this dest. The module holds data at 0x{bad:X} that differs "
+                "from the image and would be programmed over without an erase. "
+                "Nothing was erased."
+            )
+
         tick(f"Erasing {dest.name} @ 0x{dest.addr:X}", 12)
         _log(f"erase {dest.name}")
+        # A boot tile counts as not proven from the moment $6B is sent.
+        _mark_boot_unsafe(dest)
         erase_dest(bus, dest.addr, _log, timeout_s=_erase_timeout(dest))
         erased = True
         time.sleep(0.4)
@@ -1251,27 +1918,16 @@ def execute_write(
             _log(f"$6C {dest.name} from preread before abort")
             dirty = True
             program_payload(bus, dest, preread, _log)
+            # 2026-12-28: read it back before calling it restored.
+            if dest.size <= 0x20000:
+                back = _read_again(lambda: _read_mem_dest(ext, dest), dest.size)
+                if not _payload_cmp(back, preread, dest):
+                    raise WriteBlocked(f"{dest.name} preread restore did not read back")
             verified = True
+            _clear_boot_unsafe(dest)
             why = "cancelled" if stop() else "neighbor $23 changed after erase"
             raise WriteBlocked(f"{dest.name} restored from preread ({why})")
 
-        if dest.addr == SHADOW_DEST.addr:
-            payload = plan.shadow
-            if len(payload) != dest.size:
-                raise WriteBlocked("Shadow/NVPWD payload missing.")
-        else:
-            payload = plan.image[dest.addr : dest.addr + dest.size]
-        overlay = (
-            find_skip_tail_overlay(plan.image, Path(path) if path else None)
-            if clone
-            else None
-        )
-        payload = splice_skip_tails(payload, dest, preread, _log, overlay=overlay)
-        if dest.addr <= MAS_55AA_OFF < dest.addr + dest.size:
-            buf = bytearray(payload)
-            off = MAS_55AA_OFF - dest.addr
-            buf[off : off + 2] = MAS_55AA
-            payload = bytes(buf)
         total = dest.size
         written = 0
         dirty = True
@@ -1295,7 +1951,7 @@ def execute_write(
         # LAS 128 KiB: full dump-match (dest-2+ metal 2026-09-13). Larger
         # dests: 4 KiB head/tail + probes so write-entire stays < ~15 min.
         if dest.size <= 0x20000:
-            dump = _read_mem_dest(ext, dest)
+            dump = _read_again(lambda: _read_mem_dest(ext, dest), dest.size)
             if len(dump) != dest.size:
                 allow_restore = False
                 _log(
@@ -1313,13 +1969,33 @@ def execute_write(
                 raise WriteBlocked(f"{dest.name} post dump-match failed")
             mark_src = dump
         else:
-            head = _read_mem(ext, dest.addr, CHUNK)
-            tail = _read_mem(ext, dest.addr + dest.size - CHUNK, CHUNK)
+            head = _read_again(lambda: _read_mem(ext, dest.addr, CHUNK), CHUNK)
+            tail = _read_again(
+                lambda: _read_mem(ext, dest.addr + dest.size - CHUNK, CHUNK), CHUNK
+            )
+            # 2026-12-28: a read that came back short is not a mismatch. It
+            # used to start an erase and restore of a dest that may hold the
+            # whole image, with a $23 that had just stopped working. Same
+            # rule as the full dump-match above: do not touch it.
+            if len(head) != CHUNK or len(tail) != CHUNK:
+                allow_restore = False
+                _log(
+                    f"{dest.name} verify read {len(head)}+{len(tail)} B of "
+                    f"{CHUNK}+{CHUNK} — $23 incomplete. Not restoring: NOR may "
+                    "already hold the image. Power-cycle B+ if the helper is silent."
+                )
+                raise WriteBlocked(f"{dest.name} verify incomplete ($23 came back short). This dest was left as programmed.")
             if head != payload[:CHUNK] or tail != payload[-CHUNK:]:
                 raise WriteBlocked(f"{dest.name} head/tail $23 mismatch")
             for addr in blank_probe_addrs(dest):
                 off = addr - dest.addr
-                shot = _read_mem(ext, addr, 16)
+                shot = _read_again(lambda a=addr: _read_mem(ext, a, 16), 16)
+                if len(shot) != 16:
+                    allow_restore = False
+                    raise WriteBlocked(
+                        f"{dest.name} verify incomplete ($23 came back short @ 0x{addr:X}). "
+                        "This dest was left as programmed."
+                    )
                 if shot != payload[off : off + 16]:
                     raise WriteBlocked(f"{dest.name} probe $23 mismatch @ 0x{addr:X}")
             mark_src = payload
@@ -1336,6 +2012,7 @@ def execute_write(
                 )
                 raise WriteBlocked(f"{dest.name} lost 55AA at 0xBFFF8 ({mark.hex()})")
         verified = True
+        _clear_boot_unsafe(dest)
         done = 1
         _log(f"programmed {dest.name}")
 
@@ -1357,16 +2034,22 @@ def execute_write(
     except WriteBlocked as exc:
         restore_after_fault()
         n_ok, n_skip = rollback_committed_dests(bus, list(rollback or ()), ext, _log)
-        _try_reset_to_stock(ext, bus, _log)
+        if not stale_helper:
+            _try_reset_to_stock(ext, bus, _log)
         extra = _rollback_note(n_ok, n_skip, bool(rollback))
+        if boot_unsafe_note() not in extra:
+            extra += boot_unsafe_note()
         if extra:
             raise WriteBlocked(f"{exc}{extra}") from exc
         raise
     except Exception as exc:
         restore_after_fault()
         n_ok, n_skip = rollback_committed_dests(bus, list(rollback or ()), ext, _log)
-        _try_reset_to_stock(ext, bus, _log)
+        if not stale_helper:
+            _try_reset_to_stock(ext, bus, _log)
         extra = _rollback_note(n_ok, n_skip, bool(rollback))
+        if boot_unsafe_note() not in extra:
+            extra += boot_unsafe_note()
         raise WriteBlocked(f"{type(exc).__name__}: {exc}{extra}") from exc
     finally:
         if own_bus and bus is not None:

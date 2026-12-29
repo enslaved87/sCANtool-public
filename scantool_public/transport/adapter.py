@@ -68,7 +68,10 @@ def _detect_interface(iface: str) -> list[dict]:
     for c in configs or []:
         ch = c.get("channel", 0)
         name = str(c.get("device_name") or c.get("name") or iface)
-        virtual = "virtual" in str(name).lower() or iface == "virtual"
+        # 2026-12-28: python-can's UDP multicast bus is a network socket, not
+        # an adapter. It was listed as real raw CAN, so E92 read and write
+        # accepted it. Mark it virtual like the virtual bus.
+        virtual = "virtual" in str(name).lower() or iface in ("virtual", "udp_multicast")
         out.append(
             {
                 "kind": iface,
@@ -307,13 +310,14 @@ class DemoTransport:
             return [bytes([0x06, 0x41, 0x40, 0x40, 0x00, 0x00, 0x00, 0x00])]
         if mode == 0x01:
             return [self._live(pid)]
+        # 2026-12-28: service 02 replies carry the frame number after the
+        # PID (SAE J1979): 42 <pid> <frame> <data>. The demo left it out.
         if mode == 0x02 and pid == 0x02:
-            return [bytes([0x04, 0x42, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00])]
+            return [bytes([0x05, 0x42, 0x02, 0x00, 0x03, 0x00, 0x00, 0x00])]
         if mode == 0x02:
-            live = bytearray(self._live(pid))
-            if len(live) > 1 and live[1] == 0x41:
-                live[1] = 0x42
-            return [bytes(live)]
+            live = self._live(pid)
+            n = live[0] - 2
+            return [bytes([live[0] + 1, 0x42, pid, 0x00, *live[3 : 3 + n]]).ljust(8, b"\x00")]
         if mode == 0x03:
             # P0300 + P0171
             return [bytes([0x06, 0x43, 0x02, 0x03, 0x00, 0x01, 0x71, 0x00])]
@@ -365,7 +369,7 @@ class DemoTransport:
             0x0B: (1, (38,)),
             0x0C: (2, ((rpm * 4) >> 8, (rpm * 4) & 0xFF)),
             0x0D: (1, (0,)),
-            0x0E: (1, (64 + 12,)),
+            0x0E: (1, ((12 + 64) * 2,)),  # 2026-12-28: A/2 - 64 = 12 deg (was -26)
             0x0F: (1, (28 + 40,)),
             0x10: (2, (0x04, 0xB0)),
             0x11: (1, (int(8 * 255 / 100),)),

@@ -32,6 +32,32 @@ class E92ReadOutcome:
     nvpwd_class: str = ""
 
 
+def _reads_folder(output_dir: Path | None, log: LogFn) -> Path | None:
+    """A folder the dump can be written to, checked before the ECU is touched.
+
+    2026-12-28: with Documents missing or read-only the folder error escaped
+    before any result was reported. Fall back to the temp folder and say so.
+    """
+    import tempfile
+
+    wanted = output_dir or READS_DIR
+    for cand in (wanted, Path(tempfile.gettempdir()) / "sCANtool Public" / "reads"):
+        try:
+            if output_dir is None and cand is wanted:
+                ensure_user_dirs()
+            cand.mkdir(parents=True, exist_ok=True)
+            probe = cand / ".write_test"
+            probe.write_bytes(b"")
+            probe.unlink()
+        except OSError as exc:
+            log(f"cannot write to {cand} ({exc})")
+            continue
+        if cand is not wanted:
+            log(f"Dumps for this read go to {cand}")
+        return cand
+    return None
+
+
 def kernel_present() -> bool:
     return READ_KERNEL.is_file() and READ_KERNEL.stat().st_size > 100
 
@@ -111,10 +137,14 @@ def full_read(
     from scantool_public.transport.adapter import open_raw_bus
 
     E92BinExtractor, E92Variant, _classify_unused, _open_kvaser = _load_extractor()
-    ensure_user_dirs()
-    dest = output_dir or READS_DIR
-    dest.mkdir(parents=True, exist_ok=True)
     _log = log or (lambda _m: None)
+    dest = _reads_folder(output_dir, _log)
+    if dest is None:
+        return E92ReadOutcome(
+            ok=False,
+            error="No folder to save the dump in. The ECU was not touched.",
+            region="flash",
+        )
     own_bus = bus is None
     try:
         if bus is None:
@@ -126,6 +156,8 @@ def full_read(
             variant=E92Variant.LATE,
             stop_check=stop_check,
         )
+        # 2026-12-28: output_dir was accepted and then ignored.
+        ext.output_dir = dest
         # Progress: poll last_read_progress while full_read runs (same thread).
         def _tick() -> None:
             if progress is None:
@@ -201,10 +233,14 @@ def read_shadow(
     from scantool_public.transport.adapter import open_raw_bus
 
     E92BinExtractor, E92Variant, _classify_unused, _open_kvaser = _load_extractor()
-    ensure_user_dirs()
-    dest = output_dir or READS_DIR
-    dest.mkdir(parents=True, exist_ok=True)
     _log = log or (lambda _m: None)
+    dest = _reads_folder(output_dir, _log)
+    if dest is None:
+        return E92ReadOutcome(
+            ok=False,
+            error="No folder to save the dump in. The ECU was not touched.",
+            region="shadow",
+        )
     own_bus = bus is None
     try:
         if bus is None:
@@ -216,6 +252,8 @@ def read_shadow(
             variant=E92Variant.LATE,
             stop_check=stop_check,
         )
+        # 2026-12-28: output_dir was accepted and then ignored.
+        ext.output_dir = dest
 
         def _tick() -> None:
             if progress is None:

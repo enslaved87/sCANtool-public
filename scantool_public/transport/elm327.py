@@ -36,6 +36,13 @@ def _is_11bit_id(token: str) -> bool:
     return len(token) == 3 and all(c in "0123456789abcdefABCDEF" for c in token)
 
 
+def _is_obd_id(token: str) -> bool:
+    if not _is_11bit_id(token):
+        return False
+    arb = int(token, 16)
+    return 0x7E0 <= arb <= 0x7EF or arb == 0x7DF
+
+
 def _skip_line(line: str) -> bool:
     if not line or line.startswith(">"):
         return True
@@ -77,6 +84,18 @@ def parse_elm_frames(blob: str) -> list[tuple[int, bytes]]:
         tokens = [t for t in line.replace(",", " ").split() if t]
         if not tokens:
             continue
+        # 2026-12-28: this tool sets ATS0 (no spaces), so a reply line is
+        # "7E8064100BE3FA813". A 3-digit header glued to whole bytes has an
+        # odd number of hex digits; a header-less line has an even number.
+        head = tokens[0]
+        if (
+            len(tokens) == 1
+            and len(head) >= 5
+            and len(head) % 2 == 1
+            and all(c in "0123456789abcdefABCDEF" for c in head)
+            and _is_obd_id(head[:3])
+        ):
+            tokens = [head[:3], head[3:]]
         if _is_11bit_id(tokens[0]):
             arb = int(tokens[0], 16)
             if 0x7E0 <= arb <= 0x7EF or arb == 0x7DF:
@@ -103,17 +122,31 @@ def parse_elm_reply(blob: str) -> list[bytes]:
     return [data for _arb, data in parse_elm_frames(blob)]
 
 
-def parse_elm_payload(blob: str) -> bytes:
-    """Full decoded payload (VIN/CAL) without 8-byte chopping."""
+def parse_elm_payload(blob: str, rxid: int | None = None) -> bytes:
+    """Full decoded payload (VIN/CAL) of one module, without 8-byte chopping.
+
+    2026-12-28: frames of every answering module were joined in arrival
+    order. With two modules answering, the result mixed both. Frames are
+    now kept per module; rxid picks one, else the lowest ID that answered.
+    """
     frames = parse_elm_frames(blob)
     if not frames:
         return b""
-    # Prefer assembled ISO-TP if we wrapped a long line; otherwise strip PCI.
+    seen: list[int] = []
+    for arb, _data in frames:
+        if arb not in seen:
+            seen.append(arb)
+    if rxid is not None and int(rxid) in seen:
+        pick = int(rxid)
+    elif rxid is not None and len(seen) > 1:
+        return b""
+    else:
+        pick = min(seen)
     chunks: list[bytes] = []
     expected = 0
     assembled = bytearray()
-    for _arb, data in frames:
-        if len(data) < 2:
+    for arb, data in frames:
+        if arb != pick or len(data) < 2:
             continue
         kind = data[0] >> 4
         if kind == 1:
@@ -135,6 +168,8 @@ def parse_elm_payload(blob: str) -> bytes:
 
 class Elm327Transport:
     name = "elm327"
+    # The adapter sends ISO-TP flow control itself.
+    own_flow_control = True
 
     def __init__(self, port: str, bitrate: int = 500_000, baud: int | None = None):
         self.port = port
@@ -143,6 +178,7 @@ class Elm327Transport:
         self._ser = None
         self._q: list[CanFrame] = []
         self._hdr: int | None = None
+        self._cra: int | None = None
 
     def open(self) -> None:
         try:
@@ -263,34 +299,39 @@ class Elm327Transport:
         if self._ser is None:
             return
         hdr = FUNCTIONAL_ID if dest == FUNCTIONAL_ID else int(dest)
-        if hdr == self._hdr:
+        if hdr != self._hdr:
+            self._write(self._ser, f"ATSH{hdr:03X}", wait=0.4)
+            self._hdr = hdr
+        want = int(rxid) if (rxid is not None and hdr != FUNCTIONAL_ID) else None
+        if want == self._cra:
             return
-        self._write(self._ser, f"ATSH{hdr:03X}", wait=0.4)
-        if rxid is not None:
-            # Filter is optional — cheap clones often ignore ATCRA.
-            try:
-                self._write(self._ser, f"ATCRA{int(rxid):03X}", wait=0.3)
-            except Exception:
-                pass
-        self._hdr = hdr
+        # 2026-12-28: the receive filter was set for a physical request and
+        # never cleared. The next functional request then heard one module
+        # only. ATAR puts the adapter back to automatic receive.
+        try:
+            if want is None:
+                self._write(self._ser, "ATAR", wait=0.3)
+            else:
+                # Filter is optional — cheap clones often ignore ATCRA.
+                self._write(self._ser, f"ATCRA{want:03X}", wait=0.3)
+        except Exception:
+            pass
+        self._cra = want
 
-    def obd_transact(self, payload: bytes, timeout: float = 3.0) -> bytes:
-        """Mode+PID hex → assembled payload. Used for VIN/CAL on metal ELMs."""
+    def obd_transact(self, payload: bytes, timeout: float = 3.0, rxid: int | None = None) -> bytes:
+        """Mode+PID hex → assembled payload of one module (VIN/CAL)."""
         if self._ser is None:
             return b""
+        self._q.clear()
         reply = self._write(self._ser, bytes(payload).hex().upper(), wait=max(1.2, float(timeout)))
-        raw = parse_elm_payload(reply)
-        if raw:
-            return raw
-        # Fall back to concatenated data bytes if PCI wrap hid the SID.
-        frames = parse_elm_reply(reply)
-        return b"".join(bytes(fr[1:8]) for fr in frames if fr)
+        return parse_elm_payload(reply, rxid=rxid)
 
     def close(self) -> None:
         ser = self._ser
         self._ser = None
         self._q.clear()
         self._hdr = None
+        self._cra = None
         if ser is not None:
             try:
                 ser.close()
@@ -303,11 +344,20 @@ class Elm327Transport:
         payload = bytes(data)
         if len(payload) < 2:
             return
+        if (payload[0] >> 4) != 0:
+            # 2026-12-28: only single-frame requests can be typed into this
+            # adapter. A flow-control frame used to go out as an OBD request
+            # of seven zero bytes.
+            return
         n = payload[0]
         body = payload[1 : 1 + n] if n < 8 else payload[1:]
         # ELM wants mode+pid hex without PCI
         hex_cmd = body.hex().upper()
-        self.prepare_obd(int(arbitration_id), None)
+        if int(arbitration_id) != self._hdr:
+            self.prepare_obd(int(arbitration_id), None)
+        # 2026-12-28: one request, one set of answers. Frames left from the
+        # request before must not be read as the answer to this one.
+        self._q.clear()
         wait = 3.2 if hex_cmd in {"0100", "0101"} else 1.8
         reply = self._write(self._ser, hex_cmd, wait=wait)
         now = time.time()

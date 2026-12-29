@@ -9,6 +9,7 @@ from __future__ import annotations
 import subprocess
 import struct
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -26,6 +27,9 @@ VENDOR_ROOT = _VENDOR_DIR
 KERNEL_BIN = _VENDOR_DIR / "kernel.bin"
 
 DEFAULT_OUTPUT_DIR = Path.home() / "Documents" / "sCANtool Public" / "reads"
+# 2026-12-28: used when the reads folder cannot be written, so a finished
+# read is not thrown away.
+FALLBACK_OUTPUT_DIR = Path(tempfile.gettempdir()) / "sCANtool Public" / "reads"
 
 # Public: do not lock reads to one vehicle.
 EXPECTED_OS_ID = 0
@@ -362,6 +366,7 @@ def diagnose_kvaser_hardware() -> KvaserHardwareReport:
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=20,  # 2026-12-28: no limit here could hold up closing for ever
         ).strip()
         if out:
             import json
@@ -450,6 +455,7 @@ def check_bus_contention(*, exclude_pid: int | None = None) -> BusContentionRepo
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=20,  # 2026-12-28: no limit here could hold up closing for ever
         )
         for ln in out.splitlines():
             ln = ln.strip()
@@ -1009,6 +1015,12 @@ class IsoTpUdsClient:
         need = 5 + length
         if raw[0] != 0x63 or len(raw) < need:
             return False, raw
+        # 2026-12-28: the kernel echoes the address and sends exactly the
+        # length asked for. Neither was checked, so a late answer to an
+        # earlier request (other address, or longer) was taken as this one.
+        # Read, write preread, blank probe and verify all come through here.
+        if raw[1:5] != req[1:5] or len(raw) != need:
+            return False, raw
         data = raw[5 : 5 + length]
         if len(data) != length:
             return False, raw
@@ -1082,6 +1094,38 @@ class E92BinExtractor:
         self._read_phase = "read"
         self._last_battery_v: float | None = None
         self._last_battery_ts = 0.0
+        # Blocks the last read_flash() could not read (address, length).
+        # They are 0xFF in its buffer. The ECC holes are not listed here.
+        self.last_read_failed: list[tuple[int, int]] = []
+        # Where dumps go. None means DEFAULT_OUTPUT_DIR.
+        self.output_dir: Path | None = None
+
+    def _out_dir(self) -> Path:
+        return Path(self.output_dir) if self.output_dir else DEFAULT_OUTPUT_DIR
+
+    def _write_dump(self, out: Path, data: bytes) -> Path:
+        """Write a dump. If that folder fails, keep the bytes in a fallback.
+
+        2026-12-28: the ECU is already reset when the file is written. A
+        save error (folder missing, read-only, disk full) lost the read.
+        """
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(data)
+            return out
+        except OSError as exc:
+            alt = FALLBACK_OUTPUT_DIR / out.name
+            alt.parent.mkdir(parents=True, exist_ok=True)
+            alt.write_bytes(data)
+            self.log(f"WARN: could not write {out} ({exc}). Saved to {alt} instead.")
+            return alt
+
+    @staticmethod
+    def _failed_text(failed: list[tuple[int, int]]) -> str:
+        shown = ", ".join(f"0x{a:X}" for a, _n in failed[:8])
+        more = f" and {len(failed) - 8} more" if len(failed) > 8 else ""
+        total = sum(n for _a, n in failed)
+        return f"{len(failed)} block(s), {total:,} bytes, at {shown}{more}"
 
     def _simulation(self) -> bool:
         return _is_sim_bus(self.bus)
@@ -1769,6 +1813,7 @@ class E92BinExtractor:
         sim = get_active_simulator()
         if sim is None:
             return None
+        self.last_read_failed = []
         # Shadow region lives in ShadowFlashStore, not main flash image
         if start >= SHADOW_BASE and start + length <= SHADOW_BASE + SHADOW_SIZE + 0x1000:
             try:
@@ -1857,6 +1902,7 @@ class E92BinExtractor:
 
         buf = bytearray(length)
         self._active_read_buf = buf
+        self.last_read_failed = []
         checksum = 0
         skipped = 0
         last_tp = time.time()
@@ -1904,7 +1950,9 @@ class E92BinExtractor:
                             )
                             if ok:
                                 break
-                            if data and data[0] == 0x7F:
+                            # 2026-12-28: only a refusal of $23 ends the retries. A stray
+                            # refusal of another request does not.
+                            if data[:2] == b"\x7f\x23":
                                 nrc = data
                                 break
                             self.detail_log(
@@ -1925,6 +1973,7 @@ class E92BinExtractor:
                                 buf[pos + _i] = 0xFF
                                 checksum = (checksum + 0xFF) & 0xFFFFFFFF
                             skipped += 1
+                            self.last_read_failed.append((piece_addr, piece_len))
                             if skipped >= 64:
                                 raise RuntimeError(
                                     "Too many skipped blocks — abort (power-cycle ECU and retry)"
@@ -1962,7 +2011,9 @@ class E92BinExtractor:
                     )
                     if ok:
                         break
-                    if data and data[0] == 0x7F:
+                    # 2026-12-28: only a refusal of $23 ends the retries. A stray
+                    # refusal of another request does not.
+                    if data[:2] == b"\x7f\x23":
                         nrc = data
                         break
                     self.detail_log(f"  retry {attempt}/{READ_BLOCK_RETRIES} @ 0x{addr:X}")
@@ -1980,6 +2031,7 @@ class E92BinExtractor:
                         buf[pos + i] = 0xFF
                         checksum = (checksum + 0xFF) & 0xFFFFFFFF
                     skipped += 1
+                    self.last_read_failed.append((addr, blk))
                     if skipped >= 64:
                         raise RuntimeError("Too many skipped blocks — abort (power-cycle ECU and retry)")
                     if not self._reupload_kernel_after_crash():
@@ -2014,8 +2066,23 @@ class E92BinExtractor:
 
     def ecu_reset(self) -> None:
         self.detail_log("  ECU reset $11 01")
-        self.uds.uds_request([0x11, 0x01], timeout_s=2.0)
+        ok, _raw = self.uds.uds_request([0x11, 0x01], timeout_s=2.0)
         self.uds.flush()
+        if not ok and not self._simulation():
+            # 2026-12-28: the reply was not checked. A lost $11 left the
+            # read kernel in the ECU while the tool reported the read done.
+            for attempt in range(2, 4):
+                if not self.uds.wait_kernel_ack(0.6):
+                    break  # kernel no longer answers: the reset took
+                self.detail_log(f"  no reset reply — $11 01 attempt {attempt}")
+                ok, _raw = self.uds.uds_request([0x11, 0x01], timeout_s=2.0)
+                self.uds.flush()
+                if ok:
+                    break
+            if not ok and self.uds.wait_kernel_ack(0.6):
+                self.log("WARN: read kernel still answers after reset — running ECM recovery")
+                self._kernel_alive = True  # full_read's finally runs recover_to_stock()
+                return
         self._kernel_alive = False
         self._pause(2.0)
         self.detail_log("  Reset sent — allow ECU ~30s to resume normal traffic")
@@ -2031,18 +2098,34 @@ class E92BinExtractor:
     def _save_partial_read(self, data: bytes, *, osid: str, reason: str) -> Path | None:
         if not data:
             return None
-        DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         ts = time.strftime("%y%m%d-%H%M%S")
         tag = osid.replace(" ", "_")[:16] if osid else "E92A"
         sim = "_SIM" if self._simulation() else ""
         prog = self.last_read_progress
-        out = (
-            DEFAULT_OUTPUT_DIR
-            / f"E92_{tag}_PARTIAL{sim}_{prog.pct}pct_{ts}.bin"
-        )
-        out.write_bytes(data)
+        # 2026-12-28: a failed read that still has all 4 MiB (a double-read
+        # mismatch) must not look like a writable image. The Write tab takes
+        # any 4 MiB .bin, so such a file gets another ending.
+        ending = ".bin.incomplete" if len(data) >= FLASH_SIZE else ".bin"
+        out = self._out_dir() / f"E92_{tag}_PARTIAL{sim}_{prog.pct}pct_{ts}{ending}"
+        try:
+            out = self._write_dump(out, data)
+        except OSError as exc:
+            self.log(f"WARN: partial dump could not be saved ({exc})")
+            return None
         self.log(f"Partial dump ({len(data):,} B, {reason}) → {out}")
         return out
+
+    def _save_incomplete(self, data: bytes, *, osid: str, region: str) -> Path | None:
+        """Keep a dump that has unread blocks, under a name nothing will load."""
+        ts = time.strftime("%y%m%d-%H%M%S")
+        tag = osid.replace(" ", "_")[:16] if osid else "E92A"
+        sim = "_SIM" if self._simulation() else ""
+        out = self._out_dir() / f"E92_{tag}_{region}_INCOMPLETE{sim}_{ts}.bin.incomplete"
+        try:
+            return self._write_dump(out, data)
+        except OSError as exc:
+            self.log(f"WARN: incomplete dump could not be saved ({exc})")
+            return None
 
     def read_flash_only(
         self,
@@ -2073,6 +2156,7 @@ class E92BinExtractor:
             phase="verify",
         )
         second, checksum2, skipped2 = self.read_flash()
+        self._verify_failed = list(self.last_read_failed)
         if len(first) != len(second):
             raise RuntimeError(
                 f"Double-read length mismatch {len(first):,} vs {len(second):,}"
@@ -2132,6 +2216,10 @@ class E92BinExtractor:
                         self.log(f"WARN: OSID {osid} does not match expected {verify_os}")
 
                 if not self.upload_kernel():
+                    # 2026-12-28: a kernel that started after the 3 s check
+                    # was left in the ECU. Ask once more; if it answers, the
+                    # finally block below puts the ECM back on stock OS.
+                    self.is_kernel_alive(1.0)
                     result = ReadResult(ok=False, error="Kernel upload failed", vin=vin, os_id=osid)
                     self.last_read_result = result
                     return result
@@ -2147,6 +2235,33 @@ class E92BinExtractor:
                 eta = "~14 min" if verify_double else "~7 min"
                 self.log(f"Reading 0x{FLASH_SIZE:X} bytes ({eta})...")
             data, checksum, skipped = self.read_flash()
+            failed = list(self.last_read_failed)
+            if failed:
+                # 2026-12-28: a block that could not be read was filled with
+                # 0xFF and the file was saved as a good FULLREAD. Only the
+                # two ECC holes may be 0xFF fill. Stop, put the ECM back,
+                # and keep the bytes under a name that says what they are.
+                self.ecu_reset()
+                what = self._failed_text(failed)
+                kept = self._save_incomplete(data, osid=osid, region="FULLREAD")
+                self.log(f"ERR: read is not complete — {what} could not be read")
+                if kept is not None:
+                    self.log(f"Incomplete dump kept for inspection → {kept}")
+                result = ReadResult(
+                    ok=False,
+                    error=(
+                        f"Read is not complete: {what} could not be read and are "
+                        "0xFF in the kept file. Do not write this file to an ECU. "
+                        "Check the bus and read again."
+                    ),
+                    vin=vin,
+                    os_id=osid,
+                    skipped_blocks=skipped,
+                    partial_path=kept,
+                    region="flash",
+                )
+                self.last_read_result = result
+                return result
             if verify_double:
                 verified = self._verify_double_read(
                     data, verify_os=verify_os, vin=vin, osid=osid
@@ -2154,19 +2269,22 @@ class E92BinExtractor:
                 data = verified.data
                 checksum = verified.checksum
                 skipped = verified.skipped_blocks
+                if getattr(self, "_verify_failed", None):
+                    raise RuntimeError(
+                        "Double-read: the second pass could not read "
+                        + self._failed_text(self._verify_failed)
+                    )
             self.ecu_reset()
 
             out = output_path
             if out is None:
-                DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
                 ts = time.strftime("%y%m%d-%H%M%S")
                 tag = osid.replace(" ", "_")[:16] if osid else "E92A"
                 sim = "_SIM" if self._simulation() else ""
                 vtag = "_VERIFY2" if verify_double and not self._simulation() else ""
-                out = DEFAULT_OUTPUT_DIR / f"E92_{tag}_FULLREAD{sim}{vtag}_{ts}.bin"
+                out = self._out_dir() / f"E92_{tag}_FULLREAD{sim}{vtag}_{ts}.bin"
 
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(data)
+            out = self._write_dump(out, data)
             self.log(f"Saved {len(data):,} bytes → {out}")
             self.log(f"Checksum: 0x{checksum:08X}  skipped_blocks={skipped}")
 
@@ -2268,6 +2386,7 @@ class E92BinExtractor:
                     if digits and str(verify_os) not in digits and digits[:8] != str(verify_os):
                         self.log(f"WARN: OSID {osid} does not match expected {verify_os}")
                 if not self.upload_kernel():
+                    self.is_kernel_alive(1.0)  # 2026-12-28: see full_read
                     result = ReadResult(
                         ok=False,
                         error="Kernel upload failed",
@@ -2292,6 +2411,31 @@ class E92BinExtractor:
                 raise RuntimeError(
                     f"Shadow length mismatch: got {len(data)}, expected {SHADOW_SIZE}"
                 )
+            failed = list(self.last_read_failed)
+            if failed:
+                # 2026-12-28: an unread block was 0xFF fill. If it held NVPWD
+                # the tool showed "FF FF FF FF FF FF FF FF (erased)" as the
+                # password and saved a 16 KiB shadow file that a clone could
+                # write to another ECU. Report no password and no .bin.
+                if not keep_kernel and not self._simulation():
+                    self.ecu_reset()
+                what = self._failed_text(failed)
+                kept = self._save_incomplete(data, osid=osid, region="SHADOW")
+                self.log(f"ERR: shadow read is not complete — {what} could not be read")
+                result = ReadResult(
+                    ok=False,
+                    error=(
+                        f"Shadow read is not complete: {what} could not be read. "
+                        "No password is shown. Check the bus and read again."
+                    ),
+                    vin=vin,
+                    os_id=osid,
+                    skipped_blocks=skipped,
+                    partial_path=kept,
+                    region="shadow",
+                )
+                self.last_read_result = result
+                return result
 
             nvpwd_hex = ""
             nvpwd_class = ""
@@ -2309,14 +2453,12 @@ class E92BinExtractor:
 
             out = output_path
             if out is None:
-                DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
                 ts = time.strftime("%y%m%d-%H%M%S")
                 tag = osid.replace(" ", "_")[:16] if osid else "E92A"
                 sim = "_SIM" if self._simulation() else ""
-                out = DEFAULT_OUTPUT_DIR / f"E92_{tag}_SHADOW{sim}_{ts}.bin"
+                out = self._out_dir() / f"E92_{tag}_SHADOW{sim}_{ts}.bin"
 
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(data)
+            out = self._write_dump(out, data)
             self.log(f"Saved shadow {len(data):,} bytes → {out}")
             self.log(f"Checksum: 0x{checksum:08X}  skipped_blocks={skipped}")
 
@@ -2335,8 +2477,9 @@ class E92BinExtractor:
                 "nvpwd_hex": nvpwd_hex,
                 "nvpwd_class": nvpwd_class,
                 "os_id": osid,
-                "vin": vin,
-                "path": str(out),
+                # 2026-12-28: the sidecar travels with the dump. It no longer
+                # carries the VIN or the full folder path (user name).
+                "file": out.name,
                 "checksum": f"0x{checksum:08X}",
                 "skipped_blocks": skipped,
                 "read_only": True,

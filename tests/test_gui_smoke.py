@@ -49,12 +49,19 @@ class TestGuiSmoke(unittest.TestCase):
 
         self.assertIn(DemoTransport.VIN, win.ident.text())
         # Exclusive-bus drop (E92 read) must not wipe the header.
+        # 2026-12-28: the header says "reading" only while a read job runs, so
+        # the drop is now simulated the way the session does it: busy first.
+        win._session._current_op = "e92_read"
+        win._session.busy_changed.emit(True)
         win._session.connected_changed.emit(False)
         QApplication.processEvents()
         self.assertIn(DemoTransport.VIN, win.ident.text())
         self.assertIn("reading", win.ident.text())
         win._session.connected_changed.emit(True)
+        win._session._current_op = ""
+        win._session.busy_changed.emit(False)
         QApplication.processEvents()
+        self.assertNotIn("reading", win.ident.text())
 
         win._session.run_scan()
         scanned = {}

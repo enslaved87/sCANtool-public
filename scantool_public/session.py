@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import queue
+import re
 import threading
 import time
 from pathlib import Path
@@ -20,6 +21,41 @@ from scantool_public.transport.catalog import supports_e92_read
 from scantool_public.transport.obd import ObdClient
 
 _BUSY_CMDS = frozenset({"connect", "identity", "scan", "clear", "e92_read", "e92_shadow", "write"})
+# Work that must not be cut off by closing the program.
+# 2026-12-29: after a boot block could not be put back, any new job could send a reset (a read ends with $11), and a
+# module without its boot block may not start again. Nothing talks to the module until the program was restarted.
+_TOUCHES_ECU = {"connect", "identity", "scan", "clear", "snapshot", "datalog_start", "e92_read", "e92_shadow", "write"}
+
+
+def _boot_guard(cmd: str) -> str:
+    """Why this job must not reach the ECU now, or ''."""
+    if cmd not in _TOUCHES_ECU:
+        return ""
+    from scantool_public.features.e92_write import boot_unsafe_note
+
+    note = boot_unsafe_note().strip()
+    if not note:
+        return ""
+    return f"{note} sCANtool sends nothing more to this module. For a different module, close and start sCANtool again."
+
+
+_NO_ABANDON = {
+    "write": "A flash write is running. Closing now can leave the ECU half written.",
+    "e92_read": "An E92 read is running. The read kernel must be removed from the ECU first.",
+    "e92_shadow": "A shadow read is running. The read kernel must be removed from the ECU first.",
+}
+_LOG_FAIL_LIMIT = 5
+
+_VIN_SHAPED = re.compile(r"(?<![A-Z0-9])(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*[0-9])[A-Z0-9]{17}(?![A-Z0-9])")
+
+
+def redact_vins(text: str) -> str:
+    """Hide the serial part of anything shaped like a VIN.
+
+    2026-12-28: read trace files are what people post when they ask for
+    help. The first ten characters (maker, model, year) stay readable.
+    """
+    return _VIN_SHAPED.sub(lambda m: m.group(0)[:10] + "*" * 7, text or "")
 
 
 class Session(QObject):
@@ -57,6 +93,11 @@ class Session(QObject):
         self._log_hz = 5.0
         self._csv = None
         self._mark_n = 0
+        self._log_next = 0.0
+        self._log_rows = 0
+        self._log_first = 0.0
+        self._log_last = 0.0
+        self._log_fail = 0
         self._cancel_read = threading.Event()
         self._reconnect_after_read = False
         self._last_identity: dict = {}
@@ -151,6 +192,13 @@ class Session(QObject):
     def cancel_write(self) -> None:
         self._cancel_read.set()
 
+    def close_blocker(self) -> str:
+        """Why the program should not be closed right now, or ''.
+
+        The window should refuse to close while this is not empty.
+        """
+        return _NO_ABANDON.get(self._current_op, "")
+
     def shutdown(self) -> None:
         self._logging = False
         self._reconnect_after_read = False
@@ -158,6 +206,19 @@ class Session(QObject):
         self._alive = False
         self._q.put(("stop",))
         self._thread.join(timeout=2.0)
+        # Look at the job after the short wait, not before it: a job taken from
+        # the queue just as the window closes has not set its name yet.
+        op = self._current_op
+        if self._thread.is_alive() and op in _NO_ABANDON:
+            # 2026-12-28: the worker is a daemon thread. Leaving after two
+            # seconds killed a write part-way through a flash region, or left
+            # the read kernel in the ECU. Wait until the job has put the ECU
+            # back. A cancelled write finishes its region and rolls back.
+            self.log_line.emit(f"closing: waiting for {op} to finish safely")
+            # A read ends by itself: each wait in it has a limit. The five
+            # minutes are only for an adapter driver that never returns. A
+            # write is waited for without a limit.
+            self._thread.join(timeout=None if op == "write" else 300.0)
         self._close_transport()
 
     @property
@@ -192,10 +253,15 @@ class Session(QObject):
         self.status_changed.emit(text)
 
     # --- worker ---
+    def _idle_wait(self) -> float:
+        if not self._logging:
+            return 0.05
+        return max(0.0, min(0.05, self._log_next - time.monotonic()))
+
     def _run(self) -> None:
         while self._alive:
             try:
-                item = self._q.get(timeout=0.05)
+                item = self._q.get(timeout=self._idle_wait())
             except queue.Empty:
                 if self._logging:
                     self._poll_log()
@@ -204,6 +270,11 @@ class Session(QObject):
             try:
                 if cmd == "stop":
                     break
+                stop = _boot_guard(cmd)
+                if stop:
+                    self.log_line.emit(f"{cmd} refused: boot block not proven")
+                    self.error.emit(stop)
+                    continue
                 busy = cmd in _BUSY_CMDS
                 if busy:
                     self._current_op = cmd
@@ -303,8 +374,12 @@ class Session(QObject):
             except Exception:
                 pass
         if self._csv is not None:
+            # 2026-12-28: say where the log went. Disconnecting used to close
+            # the file without telling the Datalog tab.
+            saved = str(self._csv.path)
             self._csv.close()
             self._csv = None
+            self.datalog_stopped.emit(saved)
 
     def _do_identity(self) -> None:
         self._emit_activity("Reading VIN and calibration IDs…", active=True)
@@ -320,11 +395,21 @@ class Session(QObject):
     def _do_scan(self) -> None:
         self._emit_activity("Scanning DTCs, MIL, and readiness…", active=True)
         report = scanfeat.run_scan(self._client())
+        if report.get("answered") is False:
+            # 2026-12-28: nothing answered. This used to be shown as
+            # "0 code(s), MIL off". Warn instead and show no result.
+            self._last_scan = {}
+            self._emit_activity("No module answered the scan", pct=0, active=False)
+            self.error.emit(scanfeat.NO_ANSWER_TEXT)
+            return
         self._last_scan = dict(report)
         self.scan_ready.emit(report)
         n = report.get("count") or 0
         mods = len(report.get("modules") or [])
-        mil = "MIL on" if report.get("mil") else "MIL off"
+        if report.get("mil_known") is False and not report.get("mil"):
+            mil = "MIL not reported"
+        else:
+            mil = "MIL on" if report.get("mil") else "MIL off"
         self._emit_activity(
             f"Scan complete · {n} code(s) · {mods} module(s) · {mil}",
             pct=100,
@@ -347,18 +432,36 @@ class Session(QObject):
         self.snapshot_ready.emit(row)
 
     def _do_log_start(self, pids: list[str], hz: float, path: Path) -> None:
+        if self._transport is None:
+            # 2026-12-28: without an adapter the log said it was running and
+            # left a header-only file. No sample could ever be taken.
+            raise RuntimeError("Connect an adapter first. The log did not start.")
         ensure_user_dirs()
         self._log_pids = [p.upper() for p in pids]
         self._log_hz = max(0.5, min(20.0, float(hz)))
         self._csv = dlog.CsvLog(path, self._log_pids)
         self._mark_n = 0
+        self._log_rows = 0
+        self._log_fail = 0
+        self._log_first = 0.0
+        self._log_last = 0.0
+        self._log_next = time.monotonic()
         self._logging = True
         self._emit_activity(
-            f"Logging {len(self._log_pids)} PIDs at {self._log_hz:g} Hz → {path.name}",
+            f"Logging {len(self._log_pids)} PIDs, {self._log_hz:g} Hz asked → {self._csv.path.name}",
             active=True,
         )
 
+    def _log_rate_text(self) -> str:
+        """Rows written and the rate that was really reached."""
+        n = self._log_rows
+        if n >= 2 and self._log_last > self._log_first:
+            got = (n - 1) / (self._log_last - self._log_first)
+            return f"{n} rows, {got:.1f} Hz measured ({self._log_hz:g} Hz asked)"
+        return f"{n} row{'s' if n != 1 else ''}"
+
     def _do_log_stop(self) -> None:
+        was_open = self._csv is not None
         self._logging = False
         path = ""
         if self._csv is not None:
@@ -366,7 +469,9 @@ class Session(QObject):
             self._csv.close()
             self._csv = None
         self.datalog_stopped.emit(path)
-        self._emit_activity("Log stopped.", pct=100, active=False)
+        # 2026-12-28: say what was recorded, not only what was asked for.
+        text = f"Log stopped. {self._log_rate_text()}." if was_open else "Log stopped."
+        self._emit_activity(text, pct=100, active=False)
 
     def _do_mark(self, note: str) -> None:
         if self._csv is None:
@@ -380,17 +485,38 @@ class Session(QObject):
     def _poll_log(self) -> None:
         if self._transport is None:
             return
+        now = time.monotonic()
+        if now < self._log_next:
+            return
+        # 2026-12-28: rows are started on a fixed period. The old code slept
+        # a whole period after each row, so the real rate was always below
+        # the one asked for. A row that overruns is followed at once; missed
+        # slots are not made up with a burst.
+        self._log_next = max(self._log_next + 1.0 / max(self._log_hz, 0.5), now)
         try:
             row = dlog.poll_row(self._client(), self._log_pids)
         except Exception as exc:
+            self._log_fail += 1
             self.log_line.emit(f"log poll: {exc}")
+            if self._log_fail >= _LOG_FAIL_LIMIT:
+                # 2026-12-28: an unplugged adapter left "Logging…" on screen
+                # for ever. Stop, keep the file, and say why.
+                self._do_log_stop()
+                self.error.emit(
+                    f"Datalog stopped: the adapter does not respond ({exc}). "
+                    "Rows recorded before this are saved."
+                )
+                return
             time.sleep(0.2)
             return
+        self._log_fail = 0
         if self._csv is not None:
             self._csv.write_row(row["values"])
+            self._log_rows += 1
+            self._log_last = time.monotonic()
+            if self._log_rows == 1:
+                self._log_first = self._log_last
         self.datalog_row.emit(row)
-        # pace
-        time.sleep(1.0 / max(self._log_hz, 0.5))
 
     def _do_e92(self, verify_double: bool) -> None:
         spec = dict(self._last_spec or self._spec)
@@ -416,11 +542,14 @@ class Session(QObject):
         self.connected_changed.emit(False)
         self._emit_activity("E92 read — taking exclusive bus", active=True)
         self.log_line.emit("released OBD session for full-read")
-        ensure_user_dirs()
+        # 2026-12-28: a folder error here used to escape after the OBD session
+        # was closed. No result and no reconnect followed.
         log_path = LOGS_DIR / time.strftime("e92_read_%Y%m%d-%H%M%S.txt")
         try:
+            ensure_user_dirs()
             log_path.write_text("released OBD session for full-read\n", encoding="utf-8")
-        except Exception:
+        except Exception as exc:
+            self.log_line.emit(f"no trace file for this read ({exc})")
             log_path = None
 
         def log(msg: str) -> None:
@@ -430,7 +559,7 @@ class Session(QObject):
                 return
             try:
                 with log_path.open("a", encoding="utf-8") as fh:
-                    fh.write(msg + "\n")
+                    fh.write(redact_vins(msg) + "\n")
             except Exception:
                 pass
 
@@ -523,11 +652,12 @@ class Session(QObject):
         self.connected_changed.emit(False)
         self._emit_activity("Shadow password — taking exclusive bus", active=True)
         self.log_line.emit("released OBD session for shadow read")
-        ensure_user_dirs()
         log_path = LOGS_DIR / time.strftime("e92_shadow_%Y%m%d-%H%M%S.txt")
         try:
+            ensure_user_dirs()
             log_path.write_text("released OBD session for shadow read\n", encoding="utf-8")
-        except Exception:
+        except Exception as exc:
+            self.log_line.emit(f"no trace file for this read ({exc})")
             log_path = None
 
         def log(msg: str) -> None:
@@ -537,7 +667,7 @@ class Session(QObject):
                 return
             try:
                 with log_path.open("a", encoding="utf-8") as fh:
-                    fh.write(msg + "\n")
+                    fh.write(redact_vins(msg) + "\n")
             except Exception:
                 pass
 
@@ -637,7 +767,24 @@ class Session(QObject):
                 staged.write_bytes(raw)
                 path = staged
             except Exception as exc:
-                self.log_line.emit(f"cal CS restamp skipped: {exc}")
+                # 2026-12-28: this used to log one line and write the image
+                # without the restamp that was asked for. Refuse instead.
+                err = (
+                    f"Checksum restamp failed ({type(exc).__name__}: {exc}). "
+                    "Nothing was written."
+                )
+                self.log_line.emit(err)
+                self.write_done.emit(
+                    {
+                        "ok": False,
+                        "error": err,
+                        "dests_done": 0,
+                        "path": str(path),
+                        "reconnected": bool(self._transport is not None),
+                    }
+                )
+                self._emit_activity(err, pct=0, active=False)
+                return
         self._close_transport()
         self.connected_changed.emit(False)
         self.log_line.emit("released OBD session for write")
@@ -654,7 +801,15 @@ class Session(QObject):
         committed: list = []
         in_dest = False
         try:
-            bus = open_raw_bus(spec, br)
+            try:
+                bus = open_raw_bus(spec, br)
+            except Exception as exc:
+                # 2026-12-28: an adapter that would not open left the tab with
+                # no result and the OBD session closed. Nothing was written.
+                raise WriteBlocked(
+                    f"Could not open the adapter for writing ({type(exc).__name__}: {exc}). "
+                    "Nothing was written."
+                ) from exc
             for i, addr in enumerate(dests):
                 if self._cancel_read.is_set():
                     raise WriteBlocked("Write cancelled.")
@@ -748,7 +903,11 @@ class Session(QObject):
                 except Exception:
                     pass
         reconnected = False
-        if self._reconnect_after_read and spec:
+        if _boot_guard("connect"):
+            # 2026-12-29: the write helper is still in the ECU and a boot block is not proven. Leave the bus alone.
+            self.connected_changed.emit(False)
+            self.log_line.emit("not reconnected: boot block not proven, the ECU is left as it is")
+        elif self._reconnect_after_read and spec:
             try:
                 self._do_connect(spec, br)
                 reconnected = True
