@@ -79,7 +79,10 @@ class Session(QObject):
     def __init__(self):
         super().__init__()
         self._q: queue.Queue = queue.Queue()
-        self._thread = threading.Thread(target=self._run, name="scanpub-io", daemon=True)
+        # Not a daemon. The GUI loop returning used to kill this thread at
+        # once: a read left its kernel in the ECU, and a write could be
+        # abandoned after an erase. The process stays until the job ends.
+        self._thread = threading.Thread(target=self._run, name="scanpub-io", daemon=False)
         self._alive = True
         self._transport = None
         self._kind = ""
@@ -210,15 +213,18 @@ class Session(QObject):
         # the queue just as the window closes has not set its name yet.
         op = self._current_op
         if self._thread.is_alive() and op in _NO_ABANDON:
-            # 2026-12-28: the worker is a daemon thread. Leaving after two
-            # seconds killed a write part-way through a flash region, or left
-            # the read kernel in the ECU. Wait until the job has put the ECU
-            # back. A cancelled write finishes its region and rolls back.
+            # The worker is not a daemon. Leaving after two seconds used to
+            # kill a write part-way through a flash region, or leave the read
+            # kernel in the ECU. Wait until the job has put the ECU back.
+            # A cancelled write finishes its region and rolls back.
             self.log_line.emit(f"closing: waiting for {op} to finish safely")
-            # A read ends by itself: each wait in it has a limit. The five
-            # minutes are only for an adapter driver that never returns. A
-            # write is waited for without a limit.
-            self._thread.join(timeout=None if op == "write" else 300.0)
+            # No time limit. A full read takes about seven minutes, and a
+            # write must finish its region and roll back. Giving up here is
+            # what left the kernel in the ECU.
+            self._thread.join(timeout=None)
+        if self._thread.is_alive():
+            self.log_line.emit("closing: the job is still running, the adapter stays with it")
+            return
         self._close_transport()
 
     @property

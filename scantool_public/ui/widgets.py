@@ -145,6 +145,7 @@ class ElidedLabel(QLabel):
         self._mode = mode
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setMinimumWidth(40)
+        self._apply_tip()
 
     def minimumSizeHint(self) -> QSize:
         return QSize(40, self.fontMetrics().height() + 2)
@@ -152,6 +153,25 @@ class ElidedLabel(QLabel):
     def sizeHint(self) -> QSize:
         fm = self.fontMetrics()
         return QSize(fm.horizontalAdvance(self.text()) + 4, fm.height() + 2)
+
+    def setText(self, text: str) -> None:
+        super().setText(text)
+        self._apply_tip()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_tip()
+
+    def _apply_tip(self) -> None:
+        # The full line is the tooltip only when the bar actually shortens it.
+        # Doing this from paintEvent re-entered Qt on every progress line. A
+        # read emits one of those per block. That re-entry is new as of the
+        # 1.0.13 review and is not safe while a kernel is in the ECM.
+        full = self.text()
+        shown = self.fontMetrics().elidedText(full, self._mode, max(0, self.contentsRect().width()))
+        tip = full if shown != full else ""
+        if tip != self.toolTip():
+            super().setToolTip(tip)
 
     def paintEvent(self, event) -> None:  # noqa: ARG002
         opt = QStyleOption()
@@ -161,7 +181,6 @@ class ElidedLabel(QLabel):
         rect = self.contentsRect()
         full = self.text()
         shown = self.fontMetrics().elidedText(full, self._mode, max(0, rect.width()))
-        self.setToolTip(full if shown != full else "")
         self.style().drawItemText(
             painter,
             rect,

@@ -52,16 +52,17 @@ def _serial_ports() -> list[tuple[str, str]]:
 
 
 def _detect_interface(iface: str) -> list[dict]:
-    import contextlib
-    import os
-
     try:
         import can
     except Exception:
         return []
     try:
-        with open(os.devnull, "w") as devnull, contextlib.redirect_stderr(devnull):
-            configs = can.detect_available_configs(interfaces=[iface])
+        # python-can's detector starts a thread pool and shuts it down
+        # without waiting. Collecting those workers later aborts the
+        # process: no traceback, the window is simply gone. Ask the
+        # interface on this thread instead.
+        bus_class = can.interface._get_class_for_interface(iface)
+        configs = list(bus_class._detect_available_configs())
     except Exception:
         return []
     out: list[dict] = []

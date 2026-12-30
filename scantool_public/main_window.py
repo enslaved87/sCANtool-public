@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-from PySide6.QtGui import QGuiApplication, QKeySequence
+import time
+
+from PySide6.QtCore import QEvent
+from PySide6.QtGui import QAccessible, QGuiApplication, QKeySequence
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QHBoxLayout,
     QLabel,
@@ -155,6 +159,10 @@ class MainWindow(QMainWindow):
 
         self._refresh_adapters()
         self._on_conn(False)
+        app = QApplication.instance()
+        if app is not None:
+            app.setQuitOnLastWindowClosed(False)
+            app.installEventFilter(self)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -257,6 +265,19 @@ class MainWindow(QMainWindow):
 
     def _on_busy(self, busy: bool) -> None:
         self._busy = busy
+        # 2026-12-29: a UI Automation client hooked to this window, including a
+        # watcher that only meant to click Start, made Qt raise 0x8001010D on
+        # the GUI thread during the read. That exception killed the process
+        # and left the kernel in the ECM. Accessibility events stay off until
+        # the job is done.
+        # Leave the accessibility bridge off for the life of the process.
+        # Turning it back on when the job ends puts the same hole back: a
+        # client walking the window raises 0x8001010D on the GUI thread and
+        # the process ends with no crash record.
+        try:
+            QAccessible.setActive(False)
+        except Exception:
+            pass
         self._sync_connect_button()
         self._refresh_ident()
 
@@ -340,6 +361,18 @@ class MainWindow(QMainWindow):
                 op = "e92_read"
         return CLOSE_REFUSED.get(op, "")
 
+    def eventFilter(self, obj, event) -> bool:
+        # 2026-12-29: the process exited 0 during a full read. That is the
+        # GUI loop returning, which kills the read thread and leaves the
+        # kernel in the ECU. A Quit event is refused for the same reasons a
+        # window close is refused. There is no "quit anyway".
+        if event.type() == QEvent.Type.Quit:
+            reason = self._close_blocker()
+            if reason:
+                self._note_stayed_open(reason)
+                return True
+        return super().eventFilter(obj, event)
+
     def closeEvent(self, event) -> None:
         # 2026-12-28: closing the window ended the worker thread at once. In
         # the middle of a flash write that leaves a dest erased or half
@@ -348,6 +381,7 @@ class MainWindow(QMainWindow):
         reason = self._close_blocker()
         if reason:
             event.ignore()
+            self._note_stayed_open(reason)
             QMessageBox.warning(
                 self,
                 f"{PRODUCT_NAME} stays open",
@@ -359,3 +393,21 @@ class MainWindow(QMainWindow):
             return
         self._session.shutdown()
         super().closeEvent(event)
+        app = QApplication.instance()
+        if (
+            app is not None
+            and app.property("sc_quit_on_close")
+            and not self._close_blocker()
+        ):
+            app.quit()
+
+    def _note_stayed_open(self, reason: str) -> None:
+        try:
+            from scantool_public.paths import LOGS_DIR, ensure_user_dirs
+
+            ensure_user_dirs()
+            line = time.strftime("%Y-%m-%d %H:%M:%S") + " stayed open: " + reason + "\n"
+            with (LOGS_DIR / "stay_open.txt").open("a", encoding="utf-8") as fh:
+                fh.write(line)
+        except Exception:
+            pass

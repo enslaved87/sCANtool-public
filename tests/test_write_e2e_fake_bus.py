@@ -315,3 +315,64 @@ def test_rollback_restores_dest1_when_dest2_erase_fails(harness):
         assert n_ok == 1
         assert n_skip == 0
         assert world.nor[0x40000:0x40010] == preread[:16]
+
+
+def test_three_calibration_dests_one_kernel_then_a_fresh_job(harness):
+    """Write calibration is three dests. A second job uploads the kernel again."""
+    world, bus, image = harness
+    out, committed = _job(image, bus, (0x40000, 0x60000, 0x80000))
+    assert out.ok
+    assert world.uploads == 1
+    assert bus.erases == [0x40000, 0x60000, 0x80000]
+    assert bus.resets == 1
+    assert world.alive is False
+    for addr, size in ((0x40000, 0x20000), (0x60000, 0x20000), (0x80000, 0x40000)):
+        assert world.nor[addr : addr + size] == image[addr : addr + size]
+    assert [a for a, _p in committed] == [0x40000, 0x60000, 0x80000]
+
+    out2, _ = _job(image, bus, (0x40000, 0x60000, 0x80000))
+    assert out2.ok
+    assert world.uploads == 2
+    assert bus.resets == 2
+    assert world.alive is False
+
+
+def test_three_jobs_and_a_failed_second_dest_rolls_the_first_back(harness):
+    """One successful calibration, one that dies on the second erase, then a
+    third that completes. The failed job puts the first dest back."""
+    world, bus, image = harness
+    out1, _ = _job(image, bus, (0x40000, 0x60000, 0x80000))
+    assert out1.ok
+    assert world.uploads == 1
+
+    world.alive = False
+    first = execute_write(
+        image=image,
+        dest=0x40000,
+        bus=bus,
+        variant="early",
+        reuse_kernel=False,
+        reset=False,
+    )
+    assert first.ok
+    preread = first.preread
+    bus.fail_erase.add(0x60000)
+    with pytest.raises(WriteBlocked):
+        execute_write(
+            image=image,
+            dest=0x60000,
+            bus=bus,
+            variant="early",
+            reuse_kernel=True,
+            reset=False,
+            rollback=[(0x40000, preread)],
+        )
+    assert world.nor[0x40000:0x40010] == preread[:16]
+    bus.fail_erase.clear()
+
+    out3, _ = _job(image, bus, (0x40000, 0x60000, 0x80000))
+    assert out3.ok
+    assert world.uploads == 3
+    assert world.alive is False
+    for addr, size in ((0x40000, 0x20000), (0x60000, 0x20000), (0x80000, 0x40000)):
+        assert world.nor[addr : addr + size] == image[addr : addr + size]

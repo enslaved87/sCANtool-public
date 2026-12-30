@@ -135,11 +135,12 @@ compiler `.o` / `.elf` / `.map` files.
 End users download `sCANtool-windows.zip` from GitHub Releases, not
 from a clone. Attach that zip as a Release asset; do not commit it.
 
-## Notes (v1.0.13, release candidate)
+## Notes (v1.0.13)
 
-Tested on a simulated bus and in the demo mode. **Not yet run on a real
-module.** Before a release it needs one full read and one calibration
-write on a late bench module.
+Late bench module, OS 12696753, started from Explorer. Shadow, full read,
+calibration write of that module's own image, and a two-pass verification
+read all finished with the program still open. The saved file matched the
+image from before the write.
 
 - **Read.** A block that could not be read three times was stored as `FF`
   and the file was still called good. Now the read fails, names the

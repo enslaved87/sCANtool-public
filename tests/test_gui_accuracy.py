@@ -59,6 +59,7 @@ def win(app):
     w._session._current_op = ""
     w._session.close_blocker = lambda: ""
     w._write_page._job_open = w._e92_page._job_open = False
+    w._session.shutdown()
     w.close()
     app.processEvents()
 
@@ -722,6 +723,72 @@ def test_window_refuses_to_close_during_a_write_or_read(app, win, monkeypatch, o
     busy(app, win, op, False)
     stopped, shown = _close_attempt(app, win, monkeypatch)
     assert stopped and shown == []
+
+
+def test_accessibility_events_stay_off_for_the_life_of_the_window(app, win):
+    """A UI Automation client walking this window raised 0x8001010D on the
+    GUI thread and the process ended. The bridge stays off after the job."""
+    from PySide6.QtGui import QAccessible
+
+    QAccessible.setActive(True)
+    for op in ("e92_read", "e92_shadow", "write"):
+        busy(app, win, op, True)
+        assert QAccessible.isActive() is False
+        busy(app, win, op, False)
+        assert QAccessible.isActive() is False
+
+
+def test_status_label_does_not_set_its_tooltip_from_inside_paint(app):
+    from scantool_public.ui.widgets import ElidedLabel
+
+    label = ElidedLabel("x" * 400)
+    label.resize(80, 24)
+    label.show()
+    app.processEvents()
+    assert label.toolTip() == "x" * 400
+    label.repaint()
+    assert label.toolTip() == "x" * 400
+
+
+def test_closing_the_last_window_does_not_quit_the_application(app, win):
+    """A returned GUI loop is what killed the read thread. The last window
+    closing must not be enough to end it."""
+    assert app.quitOnLastWindowClosed() is False
+
+
+def test_a_quit_sent_to_the_application_is_eaten_during_a_read(app, win, monkeypatch):
+    """sendEvent's return is true either way: the filter eats the quit, or
+    QApplication handles it. aboutToQuit is the tell. It must not run."""
+    from PySide6.QtCore import QEvent
+
+    quit_seen: list[int] = []
+
+    def mark() -> None:
+        quit_seen.append(1)
+
+    app.aboutToQuit.connect(mark)
+    try:
+        monkeypatch.setattr(win._session, "close_blocker", lambda: "read kernel must be removed")
+        event = QEvent(QEvent.Type.Quit)
+        app.sendEvent(app, event)
+        assert quit_seen == []
+        assert win.isVisible()
+    finally:
+        app.aboutToQuit.disconnect(mark)
+
+
+@pytest.mark.parametrize("op", ["write", "e92_read", "e92_shadow"])
+def test_a_quit_event_is_swallowed_during_a_read_or_a_write(app, win, monkeypatch, op):
+    """Exit code 0 during a full read was the GUI loop returning. The read
+    thread died with it and the kernel stayed in the ECU."""
+    from PySide6.QtCore import QEvent
+
+    monkeypatch.setattr(win._session, "close_blocker", lambda: f"{op} is running")
+    event = QEvent(QEvent.Type.Quit)
+    assert win.eventFilter(app, event) is True
+    assert win.isVisible()
+    monkeypatch.setattr(win._session, "close_blocker", lambda: "")
+    assert win.eventFilter(app, event) is False
 
 
 def test_window_refuses_to_close_when_a_started_write_is_still_queued(app, win, monkeypatch):

@@ -189,11 +189,159 @@ def test_closing_waits_for_a_running_write(session):
     assert finished.is_set(), "shutdown returned while the write was still running"
 
 
+def test_io_thread_is_not_a_daemon_so_a_gui_exit_cannot_kill_a_job(session):
+    assert session._thread.daemon is False
+    assert session._thread.is_alive()
+
+
+def test_closing_waits_for_a_running_read(session):
+    """A full read takes longer than the old five-minute give-up. Closing
+    must wait until the read has put the module back."""
+    finished = threading.Event()
+
+    def slow_read(*_a, **_k):
+        time.sleep(3.0)
+        finished.set()
+
+    session._do_e92 = slow_read
+    session._q.put(("e92_read", False))
+    assert _wait(lambda: session.current_op == "e92_read", 2.0)
+    assert "read kernel" in session.close_blocker().lower()
+    session.shutdown()
+    assert finished.is_set(), "shutdown returned while the read was still running"
+
+
 def test_closing_is_quick_when_idle(session):
     assert session.close_blocker() == ""
     t0 = time.time()
     session.shutdown()
     assert time.time() - t0 < 2.5
+
+
+def test_gui_loop_stays_up_when_the_blocker_text_is_empty_but_a_write_is_running(monkeypatch):
+    """The close-blocker string was empty while a write was still in the
+    worker. The process then exited 0 and left the kernel in the ECM."""
+    from scantool_public import app as appmod
+
+    monkeypatch.setattr(appmod, "_note_loop_ended", lambda *_a, **_k: None)
+
+    class Thread:
+        def is_alive(self):
+            return True
+
+    class Sess:
+        def __init__(self):
+            self.current_op = "write"
+            self._thread = Thread()
+            self.shut = False
+
+        def shutdown(self):
+            self.shut = True
+
+    class Win:
+        def __init__(self):
+            self._session = Sess()
+
+        def _close_blocker(self):
+            return ""
+
+    class App:
+        def __init__(self):
+            self.calls = 0
+
+        def exec(self):
+            self.calls += 1
+            if self.calls == 2:
+                window._session.current_op = ""
+            return 0
+
+    window = Win()
+    application = App()
+    appmod.run_event_loop(application, window)
+    assert application.calls == 2
+    assert window._session.shut is True
+
+
+def test_gui_loop_is_reentered_when_it_ends_during_a_read(monkeypatch):
+    """app.exec() returning used to destroy Qt while the read thread was still
+    in the ECM. The loop must be entered again, and the thread joined before
+    Qt can be destroyed."""
+    from scantool_public import app as appmod
+
+    noted: list[tuple[str, int]] = []
+    monkeypatch.setattr(appmod, "_note_loop_ended", lambda win, reason, stays: noted.append((reason, stays)))
+
+    class App:
+        def __init__(self):
+            self.calls = 0
+
+        def exec(self):
+            self.calls += 1
+            return 0
+
+    class Sess:
+        def __init__(self):
+            self.checks = 0
+            self.shut = False
+
+        def shutdown(self):
+            self.shut = True
+
+    class Win:
+        def __init__(self):
+            self._session = Sess()
+
+        def _close_blocker(self):
+            self._session.checks += 1
+            return "read kernel must be removed" if self._session.checks == 1 else ""
+
+        def isVisible(self):
+            return True
+
+    application = App()
+    window = Win()
+    code = appmod.run_event_loop(application, window)
+    assert code == 0
+    assert application.calls == 2
+    assert noted == [("read kernel must be removed", 1)]
+    assert window._session.shut is True
+
+
+def test_gui_loop_gives_up_and_still_shuts_down_if_quit_keeps_firing(monkeypatch):
+    from scantool_public import app as appmod
+
+    monkeypatch.setattr(appmod, "_note_loop_ended", lambda *_a, **_k: None)
+
+    class App:
+        def __init__(self):
+            self.calls = 0
+
+        def exec(self):
+            self.calls += 1
+            return 0
+
+    class Sess:
+        def __init__(self):
+            self.shut = False
+
+        def shutdown(self):
+            self.shut = True
+
+    class Win:
+        def __init__(self):
+            self._session = Sess()
+
+        def _close_blocker(self):
+            return "a flash write is running"
+
+        def isVisible(self):
+            return True
+
+    application = App()
+    window = Win()
+    appmod.run_event_loop(application, window)
+    assert application.calls == 5
+    assert window._session.shut is True
 
 
 # ---- write preparation --------------------------------------------------
