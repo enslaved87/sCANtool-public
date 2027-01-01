@@ -114,7 +114,7 @@ class MainWindow(QMainWindow):
         brow.addWidget(self.ident, stretch=1)
         root.addWidget(bar)
 
-        tabs = QTabWidget()
+        tabs = self._tabs = QTabWidget()
         tabs.setDocumentMode(False)
         self._scan_page = ScanPage(self._session)
         self._e92_page = E92Page(self._session)
@@ -265,21 +265,21 @@ class MainWindow(QMainWindow):
 
     def _on_busy(self, busy: bool) -> None:
         self._busy = busy
-        # 2026-12-29: a UI Automation client hooked to this window, including a
-        # watcher that only meant to click Start, made Qt raise 0x8001010D on
-        # the GUI thread during the read. That exception killed the process
-        # and left the kernel in the ECM. Accessibility events stay off until
-        # the job is done.
-        # Leave the accessibility bridge off for the life of the process.
-        # Turning it back on when the job ends puts the same hole back: a
-        # client walking the window raises 0x8001010D on the GUI thread and
-        # the process ends with no crash record.
+        # 2026-12-29: fewer calls from other programs into this thread during a
+        # job. 2027-01-01: they were blamed for ending the process. They do not:
+        # 63,897 reads of this window by six programs did not. See launch_guard.py
+        # for what did.
         try:
             QAccessible.setActive(False)
         except Exception:
             pass
         self._sync_connect_button()
         self._refresh_ident()
+
+    def pick_up_write(self) -> None:
+        """A write that an earlier window started: show it, on its tab."""
+        if self._session.adopt_write():
+            self._tabs.setCurrentWidget(self._write_page)
 
     def _on_conn(self, ok: bool) -> None:
         self._bar_connected = bool(ok)

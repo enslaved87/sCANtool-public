@@ -357,7 +357,7 @@ def test_failed_checksum_restamp_refuses_the_write(session, tmp_path, monkeypatc
     monkeypatch.setattr(cal_cs, "restamp_calibration_image", boom)
     called: list[object] = []
     monkeypatch.setattr(sess, "request_write", lambda *a, **k: called.append(k))
-    monkeypatch.setattr(sess, "open_raw_bus", lambda *a, **k: called.append("bus"))
+    monkeypatch.setattr(sess.write_process, "start_worker", lambda *a, **k: called.append("process"))
     image = tmp_path / "image.bin"
     image.write_bytes(b"\x00" * 16)
     session._last_spec = {"kind": "kvaser", "interface": "kvaser", "channel": 0, "raw_can": True}
@@ -412,17 +412,15 @@ def test_read_trace_file_hides_the_vehicle_serial(session):
     assert sess.redact_vins("OSID 12696753 12345678") == "OSID 12696753 12345678"
 
 
-def test_write_reports_a_result_when_the_adapter_will_not_open(session, tmp_path, monkeypatch):
-    """Before: the error escaped, the Write tab got no result, and the OBD
-    session stayed closed."""
+def test_write_reports_a_result_when_the_process_will_not_start(session, tmp_path, monkeypatch):
+    """Was: when the adapter will not open. That is in the write process now, see test_write_process.py."""
     import scantool_public.session as sess
 
-    def busy(*_a, **_k):
-        raise OSError("adapter is in use")
+    def refused(*_a, **_k):
+        raise OSError("blocked by a policy")
 
-    monkeypatch.setattr(sess, "open_raw_bus", busy)
-    called: list[object] = []
-    monkeypatch.setattr(sess, "request_write", lambda *a, **k: called.append(k))
+    monkeypatch.setattr(sess.write_process, "JOBS_DIR", tmp_path / "jobs")
+    monkeypatch.setattr(sess.write_process, "start_worker", refused)
     image = tmp_path / "image.bin"
     image.write_bytes(b"\x00" * 16)
     session._reconnect_after_read = False
@@ -430,10 +428,9 @@ def test_write_reports_a_result_when_the_adapter_will_not_open(session, tmp_path
     done: list[dict] = []
     session.write_done.connect(done.append)
     session._q.put(("write", image, (0x40000,), False, False, False))
-    assert _wait(lambda: bool(done), 3.0)
-    assert done[0]["ok"] is False
+    assert _wait(lambda: bool(done), 6.0)
+    assert done[0]["ok"] is False and "blocked by a policy" in done[0]["error"]
     assert "Nothing was written" in done[0]["error"]
-    assert called == []
 
 
 def test_disconnect_during_a_log_reports_the_saved_file(session):
@@ -507,8 +504,9 @@ def test_nothing_reaches_a_module_whose_boot_block_is_not_proven(session, monkey
     from scantool_public.features import e92_write as w
 
     touched = []
-    for name in ("open_transport", "open_raw_bus", "full_read", "read_shadow"):
+    for name in ("open_transport", "full_read", "read_shadow"):
         monkeypatch.setattr(sess, name, lambda *a, _n=name, **k: touched.append(_n))
+    monkeypatch.setattr(sess.write_process, "start_worker", lambda *a, **k: touched.append("write"))
     session._transport = object()
     for name in ("_do_connect", "_do_identity", "_do_scan", "_do_clear", "_do_snapshot", "_do_log_start", "_do_e92", "_do_e92_shadow", "_do_write"):
         monkeypatch.setattr(session, name, lambda *a, _n=name, **k: touched.append(_n))

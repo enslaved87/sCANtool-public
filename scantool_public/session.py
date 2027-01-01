@@ -3,27 +3,29 @@
 from __future__ import annotations
 
 import queue
-import re
 import threading
 import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
+from scantool_public import launch_guard, write_process
 from scantool_public.features import datalog as dlog
 from scantool_public.features import identity as ident
 from scantool_public.features import scan as scanfeat
 from scantool_public.features.e92_read import full_read, kernel_present, read_shadow
 from scantool_public.features.write_gate import WriteBlocked, request_write, write_status
 from scantool_public.paths import LOGS_DIR, ensure_user_dirs
-from scantool_public.transport.adapter import list_adapters, open_raw_bus, open_transport
+from scantool_public.redact import redact_vins
+from scantool_public.transport.adapter import list_adapters, open_transport
 from scantool_public.transport.catalog import supports_e92_read
 from scantool_public.transport.obd import ObdClient
 
-_BUSY_CMDS = frozenset({"connect", "identity", "scan", "clear", "e92_read", "e92_shadow", "write"})
+_BUSY_CMDS = frozenset({"connect", "identity", "scan", "clear", "e92_read", "e92_shadow", "write", "write_adopt"})
 # Work that must not be cut off by closing the program.
 # 2026-12-29: after a boot block could not be put back, any new job could send a reset (a read ends with $11), and a
 # module without its boot block may not start again. Nothing talks to the module until the program was restarted.
+_LEAVES_A_HELPER = {"e92_read", "e92_shadow", "write"}      # ended half way, these leave their helper in the module
 _TOUCHES_ECU = {"connect", "identity", "scan", "clear", "snapshot", "datalog_start", "e92_read", "e92_shadow", "write"}
 
 
@@ -45,17 +47,6 @@ _NO_ABANDON = {
     "e92_shadow": "A shadow read is running. The read kernel must be removed from the ECU first.",
 }
 _LOG_FAIL_LIMIT = 5
-
-_VIN_SHAPED = re.compile(r"(?<![A-Z0-9])(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*[0-9])[A-Z0-9]{17}(?![A-Z0-9])")
-
-
-def redact_vins(text: str) -> str:
-    """Hide the serial part of anything shaped like a VIN.
-
-    2026-12-28: read trace files are what people post when they ask for
-    help. The first ten characters (maker, model, year) stay readable.
-    """
-    return _VIN_SHAPED.sub(lambda m: m.group(0)[:10] + "*" * 7, text or "")
 
 
 class Session(QObject):
@@ -106,6 +97,7 @@ class Session(QObject):
         self._last_identity: dict = {}
         self._last_scan: dict = {}
         self._current_op = ""
+        self._write_folder: Path | None = None
         self._thread.start()
 
     # --- public commands (GUI thread) ---
@@ -281,9 +273,18 @@ class Session(QObject):
                     self.log_line.emit(f"{cmd} refused: boot block not proven")
                     self.error.emit(stop)
                     continue
+                if cmd in _LEAVES_A_HELPER and launch_guard.ends_with_its_starter():
+                    self.log_line.emit(f"{cmd} refused: this program would be ended by the one that started it")
+                    self.error.emit(launch_guard.TEXT)
+                    continue
+                if cmd in _TOUCHES_ECU and write_process.running_elsewhere(self._write_folder):
+                    self.log_line.emit(f"{cmd} refused: a write is running")
+                    self.error.emit(write_process.OTHER_WINDOW)
+                    continue
                 busy = cmd in _BUSY_CMDS
                 if busy:
-                    self._current_op = cmd
+                    # To the tabs a write that is picked up again is a write like any other.
+                    self._current_op = "write" if cmd == "write_adopt" else cmd
                     self.busy_changed.emit(True)
                 try:
                     if cmd == "connect":
@@ -331,6 +332,8 @@ class Session(QObject):
                             clone=bool(item[4]) if len(item) > 4 else False,
                             restamp=bool(item[5]) if len(item) > 5 else False,
                         )
+                    elif cmd == "write_adopt":
+                        self._do_adopt(item[1])
                 finally:
                     if busy:
                         self._current_op = ""
@@ -795,124 +798,110 @@ class Session(QObject):
         self.connected_changed.emit(False)
         self.log_line.emit("released OBD session for write")
 
-        def log(msg: str) -> None:
-            self.log_line.emit(msg)
-            self._emit_activity(msg, active=True)
+        from scantool_public.features.e92_write import live_module_is_late
 
-        n = len(dests)
-        done = 0
-        payload: dict = {"ok": False, "error": "", "dests_done": 0, "path": str(path)}
-        bus = None
-        resident = False
-        committed: list = []
-        in_dest = False
         try:
-            try:
-                bus = open_raw_bus(spec, br)
-            except Exception as exc:
-                # 2026-12-28: an adapter that would not open left the tab with
-                # no result and the OBD session closed. Nothing was written.
-                raise WriteBlocked(
-                    f"Could not open the adapter for writing ({type(exc).__name__}: {exc}). "
-                    "Nothing was written."
-                ) from exc
-            for i, addr in enumerate(dests):
-                if self._cancel_read.is_set():
-                    raise WriteBlocked("Write cancelled.")
-                part = i + 1
-                last = i + 1 == n
-
-                def prog(info: dict, _i=i, _addr=addr) -> None:
-                    inner = int(info.get("pct") or 0)
-                    overall = int((_i * 100 + inner) / n) if n else inner
-                    text = str(info.get("text") or info.get("dest") or "")
-                    line = f"Write {part}/{n}  {text}".strip()
-                    self.write_progress.emit({**info, "pct": overall, "text": line, "part": part, "parts": n})
-                    self._emit_activity(line, pct=overall, active=True)
-
-                self._emit_activity(f"Write {part}/{n}", active=True)
-                in_dest = True
-                from scantool_public.features.e92_write import (
-                    find_clone_shadow,
-                    live_module_is_late,
-                )
-
-                late = live_module_is_late(self._last_identity)
-                shadow = find_clone_shadow(Path(path)) if clone else None
-                out = request_write(
-                    path=path,
-                    dest=addr,
-                    spec=spec,
-                    bitrate=br,
-                    variant="early",
-                    log=log,
-                    stop_check=self._cancel_read.is_set,
-                    progress=prog,
-                    bus=bus,
-                    reuse_kernel=resident,
-                    reset=last,
-                    allow_image_mismatch=allow_image_mismatch or clone,
-                    rollback=committed,
-                    clone=clone,
-                    restamp=False,
-                    late=late,
-                    shadow=shadow or b"",
-                )
-                in_dest = False
-                done += int(out.dests_done or 0)
-                resident = not last
-                if out.preread:
-                    committed.append((out.dest or addr, out.preread))
-                payload["path"] = out.path or payload["path"]
-            payload["ok"] = True
-            payload["dests_done"] = done
-        except WriteBlocked as exc:
-            extra = ""
-            if committed and bus is not None and not in_dest:
-                from scantool_public.features.e92_write import (
-                    WRITE_KERNEL,
-                    _rollback_note,
-                    add_vendor_to_path,
-                    rollback_committed_dests,
-                    reset_to_stock_best_effort,
-                )
-
-                log("write stopped — restoring dests already programmed")
-                extra = ""
-                try:
-                    add_vendor_to_path()
-                    from ecu_bin_extractor import E92BinExtractor, E92Variant  # type: ignore
-
-                    ext = E92BinExtractor(
-                        bus,
-                        log=log,
-                        detail_log=log,
-                        variant=E92Variant.EARLY,
-                        kernel_path=WRITE_KERNEL,
-                    )
-                    n_ok, n_skip = rollback_committed_dests(bus, committed, ext, log)
-                    extra = _rollback_note(n_ok, n_skip, True)
-                except Exception as rec:
-                    log(f"rollback aborted: {rec}")
-                    extra = _rollback_note(0, len(committed), True)
-                reset_to_stock_best_effort(bus, log)
+            folder = write_process.create_job(
+                image=Path(path).read_bytes(),
+                path=path,
+                dests=dests,
+                spec=spec,
+                bitrate=br,
+                allow_image_mismatch=allow_image_mismatch,
+                clone=clone,
+                late=live_module_is_late(self._last_identity),
+            )
+        except Exception as exc:
             payload = {
                 "ok": False,
-                "error": str(exc) + extra,
-                "dests_done": done,
+                "error": f"The write could not be prepared ({type(exc).__name__}: {exc}). Nothing was written.",
+                "dests_done": 0,
                 "path": str(path),
             }
-        finally:
-            if bus is not None:
+        else:
+            payload = self._follow_write(folder, start=True)
+        self._finish_write(payload, spec, br)
+
+    def _follow_write(self, folder: Path, *, start: bool) -> dict:
+        """Show a write process until it has a result. 2026-12-31: the write itself is not in this process."""
+        viewer = write_process.FileLock(folder / "viewer")
+        viewer.acquire(1.0)
+        self._write_folder = folder
+        try:
+            proc = None
+            if start:
                 try:
-                    bus.shutdown()
-                except Exception:
-                    pass
+                    proc = write_process.start_worker(folder)
+                except OSError as exc:
+                    return {
+                        "ok": False,
+                        "error": f"{write_process.NO_START} ({type(exc).__name__}: {exc})",
+                        "dests_done": 0,
+                        "path": "",
+                    }
+            return write_process.follow(folder, self._on_write_event, self._cancel_read.is_set, proc)
+        finally:
+            viewer.release()
+            write_process.discard(folder)
+            self._write_folder = None
+
+    def _on_write_event(self, event: dict) -> None:
+        kind = event.get("kind")
+        if kind == "log":
+            self.log_line.emit(str(event.get("text") or ""))
+            self._emit_activity(str(event.get("text") or ""), active=True)
+        elif kind == "activity":
+            self._emit_activity(str(event.get("text") or ""), pct=event.get("pct"), active=True)
+        elif kind == "progress":
+            self.write_progress.emit(dict(event.get("info") or {}))
+
+    def adopt_write(self) -> bool:
+        """After a start: show a write that an earlier window began. False when there is none."""
+        found = False
+        write_process.sweep()
+        for folder in write_process.unfinished_jobs():
+            if not write_process.viewed(folder):
+                self._q.put(("write_adopt", folder))
+                found = True
+        return found
+
+    def _do_adopt(self, folder: Path) -> None:
+        alive = write_process.alive(folder)
+        if write_process.viewed(folder):
+            return      # another window was faster
+        try:
+            job = write_process.load_job(folder)
+        except (OSError, ValueError):
+            if not alive:
+                write_process.discard(folder)
+            return
+        spec, br = dict(job.get("spec") or {}), int(job.get("bitrate") or 500_000)
+        self._cancel_read.clear()
+        self.log_line.emit(
+            "an earlier window started a write that is still running"
+            if alive
+            else "a write ran on after an earlier window was gone. This is its result"
+        )
+        payload = self._follow_write(folder, start=False)
+        # The adapter is opened again only for a write that ended just now.
+        # The module may have been unplugged or exchanged since an older one.
+        self._reconnect_after_read = alive
+        if alive:
+            self._last_spec, self._last_bitrate = dict(spec), br
+        self._finish_write(payload, spec, br)
+
+    def _finish_write(self, payload: dict, spec: dict, br: int) -> None:
+        done = int(payload.get("dests_done") or 0)
         reconnected = False
         if _boot_guard("connect"):
             # 2026-12-29: the write helper is still in the ECU and a boot block is not proven. Leave the bus alone.
             self.connected_changed.emit(False)
             self.log_line.emit("not reconnected: boot block not proven, the ECU is left as it is")
+        elif payload.get("no_reconnect"):
+            # The write process is gone and its helper may still wait for flash data. It would take an
+            # identity request for data.
+            self.connected_changed.emit(False)
+            self.log_line.emit("not reconnected: the write helper may still be in the ECU, it is left as it is")
         elif self._reconnect_after_read and spec:
             try:
                 self._do_connect(spec, br)

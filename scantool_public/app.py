@@ -19,11 +19,7 @@ _FAULT_FILE = None
 
 
 def _arm_fault_log() -> None:
-    """Dump every thread every 20 s, and on a hard crash.
-
-    The full read's process has been dying with no Python traceback and no
-    Windows error record. The repeating dump is the last stack we can keep.
-    """
+    """Dump every thread every 20 s, and on a hard crash. Only when asked for."""
     global _FAULT_FILE
     import faulthandler
 
@@ -151,11 +147,13 @@ def run_event_loop(app, win) -> int:
 
 
 def run(argv: list[str] | None = None) -> int:
+    from scantool_public import write_process
+
+    folder = write_process.worker_folder(list(argv) if argv is not None else sys.argv)
+    if folder:
+        # 2026-12-31: this process was started to write. No window, no Qt.
+        return write_process.worker_main(folder)
     os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
-    # Qt's UI Automation provider raises 0x8001010D on the GUI thread when a
-    # client is attached. That exception ends the process. The read kernel
-    # is then left in the ECM. The provider stays off.
-    os.environ["QT_ACCESSIBILITY"] = "0"
     # Left on, this dump handler turns a recoverable UI Automation fault
     # (0x8001010D) into a dead process. Arm it only when asked.
     if os.environ.get("SCANTOOL_FAULT_LOG") == "1":
@@ -198,6 +196,7 @@ def run(argv: list[str] | None = None) -> int:
         win = MainWindow()
         app.installEventFilter(win)
         win.show()
+        win.pick_up_write()
 
         def _about_to_quit() -> None:
             # Who asked the loop to end. A normal close has an empty blocker.

@@ -160,16 +160,12 @@ class WritePage(QWidget):
         self.pf_early = QCheckBox("This ECM is EARLY or LATE E92")
         self.pf_tools = QCheckBox("Other scan tools unplugged, key ON, engine OFF")
         self.pf_brick = QCheckBox("I understand a failed write can brick the module")
-        # 2026-12-28: this box is an option, not a fourth confirmation, and it
-        # said "Fix calibration checksums". The code recalculates four segment
-        # checksums in LAS 0x40000 and leaves the Engine segment alone.
+        # 2026-12-31: every calibration segment listed in the file, Engine included.
         self.pf_cs = QCheckBox("Option: recalculate checksums (Write calibration)")
         self.pf_cs.setToolTip(
             "Used by Write calibration only. Before the write, the checksums of "
-            "the System, Fuel, Speedo and EngineDiag segments in the image are "
-            "recalculated. The Engine segment is not. If the recalculation "
-            "fails, the log says so. Read there whether the write was refused "
-            "or went on with the image as it is."
+            "every calibration segment listed in the file are recalculated, the "
+            "Engine segment included. If that is not possible, nothing is written."
         )
         self.pf_cs.setChecked(True)
         self.pf_early.stateChanged.connect(self._sync)

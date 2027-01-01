@@ -135,9 +135,22 @@ compiler `.o` / `.elf` / `.map` files.
 End users download `sCANtool-windows.zip` from GitHub Releases, not
 from a clone. Attach that zip as a Release asset; do not commit it.
 
+## Notes (v1.0.14)
+
+On newer operating systems the checksum option of 1.0.13 and earlier wrote to wrong places in the calibration. If you used Write calibration with it, write your original file again with 1.0.14.
+
+- **A write no longer depends on the window.** It runs in a process of its
+  own. If the window closes unexpectedly, the write goes on to its end, and the
+  next start of sCANtool shows it. Every write keeps a log in
+  `Documents\sCANtool Public\logs` (`e92_write_*.txt`, VIN serials hidden).
+  Keep the PC on and the adapter plugged in, as before.
+- **Start sCANtool with a double-click in Explorer.** Some command tools and
+  script runners end every program they started, without a warning. sCANtool
+  notices that now and refuses to read or write an ECU when started that way.
+
 ## Notes (v1.0.13)
 
-Late bench module, OS 12696753, started from Explorer. Shadow, full read,
+Late bench module, started from Explorer. Shadow, full read,
 calibration write of that module's own image, and a two-pass verification
 read all finished with the program still open. The saved file matched the
 image from before the write.
@@ -217,7 +230,7 @@ image from before the write.
   same EARLY/LATE family. Boot and `0x1F000` stay. Immobilizer/BCM
   is not cloned — the spare may not start the vehicle until the BCM is paired.
 - Write tab shows image VIN/OS, skip-tail splice note, and time estimate.
-  Write calibration can restamp System/Fuel/Speedo/EngineDiag CS (not Engine).
+  Used by Write calibration only. Before the write, the checksums of every calibration segment listed in the file are recalculated, the Engine segment included. If that is not possible, nothing is written.
   After a successful write the tool reports live VIN / CAL / `$1A C0/C1` / `$09 06`.
 - Identity tab shows `$09 06` CVN/CS words (stored, not planted).
 
