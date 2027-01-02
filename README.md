@@ -49,7 +49,7 @@ Read and write kernels are never resident together.
 The Windows exe is **not** in this git tree. Download the zip from
 [Releases](https://github.com/enslaved87/sCANtool-public/releases)
 (`sCANtool-windows.zip`), unzip it, and double-click `sCANtool.exe`.
-Current release is **v1.0.13** (a read or write keeps running if the window is closed). A full read still keeps `…F800` tails; only the two 8-byte ECC holes stay `FF`.
+Current release is **v1.0.14** (the checksum option now works on newer operating systems, and a write no longer depends on the window). A full read still keeps `…F800` tails; only the two 8-byte ECC holes stay `FF`.
 `LICENSE` is in that folder.
 
 Kvaser / Peak / SLCAN adapters need their vendor driver installed on
